@@ -289,7 +289,9 @@ describe("notification app icon catalog", () => {
     expect(markup).toContain("max-h-[200px]");
     expect(markup).toContain("rounded-[30px]");
     expect(markup).toContain("bg-[#1c1c1e]");
-    expect(markup).toContain("truncate text-[30px] font-semibold leading-[36px]");
+    expect(markup).toContain(
+      "truncate text-[30px] font-semibold leading-[36px]",
+    );
     expect(markup).toContain("tracking-tight");
     expect(markup).toContain("whitespace-pre-wrap break-words line-clamp-2");
     expect(markup).not.toContain("opacity-80 truncate");

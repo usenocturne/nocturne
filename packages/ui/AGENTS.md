@@ -28,9 +28,9 @@ packages/ui/
     ├── main.tsx          # Entry: ReactDOM.createRoot(...).render(<App />)
     ├── App.tsx           # God component: auth flow, routing, providers
     ├── index.css         # Tailwind directives + global styles + `:root` block defining `--font-*` CSS vars (resolve to system-installed font families)
-    ├── pages/Home.jsx    # Sidebar-driven home (+ sections under pages/home/)
+    ├── pages/Home.tsx    # Sidebar-driven home (+ sections under pages/home/)
     ├── components/       # UI components — see src/components/AGENTS.md
-    ├── hooks/            # 18 hooks, ~10K lines, singleton state — see src/hooks/AGENTS.md
+    ├── hooks/            # Data and communication hooks, singleton state — see src/hooks/AGENTS.md
     ├── mockingbird/      # Alt UI (stock Spotify skin) — see src/mockingbird/AGENTS.md
     ├── contexts/         # SettingsContext, OTAContext, NotificationContext, VoiceContext
     └── utils/            # colorExtractor (album art → gradient), helpers
@@ -85,7 +85,7 @@ The splash, provider state, notification bridge, Recents, and shared shell stay 
 
 ### Quick Access Context Identity
 
-Spotify contexts used by quick access are normalized through `src/utils/spotifyContext.ts`. Liked Songs aliases resolve to the stable `spotify:collection:your-music` sentinel, and legacy `spotify:user:<owner>:playlist:<id>` contexts resolve to canonical playlist URIs before metadata lookup, storage, or playback. Keep this boundary shared by the main and Mockingbird skins so personalized yearly playlists do not depend on which URI form a companion reports.
+Spotify contexts used by quick access are normalized through `src/utils/spotifyContext.ts`. Liked Songs aliases resolve to the stable `spotify:collection:your-music` sentinel, and legacy `spotify:user:<owner>:playlist:<id>` contexts resolve to canonical playlist URIs before metadata lookup, storage, or playback. Keep this boundary shared by the main and Mockingbird skins so personalized yearly playlists do not depend on which URI form a companion reports. Never parse these URIs with fixed segment positions.
 
 ### Voice Cancel Contract
 
@@ -133,6 +133,8 @@ Send every `spotify.image.fetch` URL through `toDisplaySizedImageUrl` (`utils/im
 
 The Now Playing cover in both skins opts into `showPreview`. It requests the 64 px album cover (`toPreviewImageUrl`) before the full one, shows it undimmed until the full cover arrives, then aborts the preview if it is still pending. Skip the preview when the full cover is already cached, and never let a preview load or failure trigger `onLoad` or `onError`. Other covers do not use previews, because each one costs another Bluetooth round trip.
 
+Background gradients start from the same 64 px album cover and then fade to the full cover's colors (`loadCoverColors` in `useGradientTransition.ts`). The small cover alone is close but not equal: over 148 covers about 9% picked a visibly different accent, because the extractor samples single pixels. The full cover often arrives during the 3 second fade, so `GradientBackground` adds an opaque layer for every change (`utils/gradientLayers.ts`) that fades in over the older ones. Never recolor a visible layer, which jumps, or fade the older ones out, which dims the background halfway through and looks like the gradient appears twice. A cover whose full colors were already shown skips the small one, even after its colors expire.
+
 Spotify authentication status can arrive before the companion's `app.ready` event during a cold AccessorySetupKit launch. The first `spotify.player.state` response may be empty while the companion finishes startup. Keep the bounded post-ready retry in `useSpotifyPlayerState.ts`, and do not treat an empty warmup response as authoritative because it can erase native phone metadata. The retry is keyed to the monotonic `app.ready` generation because BlueZ's generic Bluetooth `connected` flag can remain false for a healthy iAP2 session.
 
 Spotify local files are identified by their `spotify:local:` item URI because player-state responses do not reliably include `is_local`. Never send `spotify:localfileimage:` through `spotify.image.fetch`; show the not-playing asset until correlated phone artwork arrives. Periodic player-state responses can contain blank artist names, so preserve named artists and pushed blob artwork only for the exact same local URI or while a same-title pending placeholder resolves to that URI, then derive a missing artist from the local URI when no richer metadata exists. Keep the heart visible for local files and phone media in the main UI. Mockingbird preserves its Spotify heart behavior but uses a spacer for other media. Canonical Spotify actions use the track id, local collection actions use the complete `spotify:local:` URI, and main-UI phone media actions use `media.control.like` or `media.control.unlike`. Never gate main-UI phone-media heart visibility on source capability; the focused playback app decides whether the control has an effect.
@@ -175,11 +177,11 @@ Library startup follows the same readiness boundary. `useSpotifyData.ts` must no
 
 - **Don't add `<Route>` declarations** — the Router is a shell for `useNavigate` only (see ROUTING above). App routing is a state machine in `App.tsx`.
 - **Target is the kiosk's latest Chrome.** Modern JS/CSS is fine — no legacy plugin, no polyfills, no inset shorthand fix. Don't reintroduce Chrome 69 workarounds (manual `globalThis`/`Promise.allSettled`/`crypto.randomUUID` fallbacks, `top/right/bottom/left` instead of `inset:`, `@vitejs/plugin-legacy`).
-- **Don't import mockingbird code from main Nocturne UI** (except `UIShell.jsx` and the already-lazy `BTPairing` overlay in `App.tsx`). The skin is isolated and uses MobX — importing leaks into the Nocturne bundle.
-- **Don't call Spotify Web API directly.** All Spotify data flows through `useSpotifyData`/`useSpotifyWebSocket` → daemon WebSocket. OAuth is handled daemon-side.
+- **Don't import mockingbird code from main Nocturne UI** (except `UIShell.tsx` and the already-lazy `BTPairing` overlay in `App.tsx`). The skin is isolated and uses MobX — importing leaks into the Nocturne bundle.
+- **Don't call Spotify Web API directly.** All Spotify data flows through `useSpotifyData`/`useSpotifyWebSocket` → daemon WebSocket. The companions own Spotify OAuth.
 - **Production source is TypeScript.** Preserve strict shared contracts; do not add type suppressions to work around the remaining source typing backlog.
 - **Don't add a new state store** when a hook with module-level state will do. Context is used sparingly — for settings, notifications, OTA, and the voice-assistant overlay (`VoiceContext`). Do not add a new Context for a hook with module-level state; see the 4 singleton hooks in `src/hooks/`.
-- **`src/components/voice/icons/` remains an empty legacy placeholder.** New main-UI voice UI lives in `src/components/common/overlays/voice/` (aligning with the overlays convention). Mockingbird still owns its own voice UI at `src/mockingbird/ui/components/Listening/` — the two are independent.
+- **Main-UI voice UI lives in `src/components/common/overlays/voice/`.** Mockingbird owns its own voice UI at `src/mockingbird/ui/components/Listening/` — the two are independent.
 
 ## COMMANDS
 
@@ -202,18 +204,14 @@ bun run lint-check    # Full source typecheck + Prettier --check (CI)
 - **Typecheck covers all source.** `bun run typecheck` strictly checks the complete `src/` TypeScript tree and its TypeScript tests. `lint-check` also runs this gate. Use concrete props, method responses, models, refs, and callback signatures; never restore loose object/array/function intersection aliases or narrow the compiler include to hide errors. Missing Bun and transition-group test/API declarations are development-only dependencies pinned to the existing runtime versions.
 - **Font binaries do not ship in the UI bundle.** The Yocto `nocturne-fonts` package installs them system-wide, and Chromium resolves Inter, Noto, and `Circular Sp UI v3 T` through fontconfig. Mockingbird's non-Latin Circular files rely on the image's scan-time family mapping, so validate font changes against the image package rather than only the Vite bundle.
 - **The app uses Tailwind 3 through `postcss.config.js`.** Do not reinstall the unused Tailwind 4 PostCSS plugin or migrate without a coordinated plan for Mockingbird SCSS and Headless UI.
-- **`react-transition-group@4.4.5` is pinned** for React 19 compat via `mockingbird/ui/components/CSSTransitionCompat.jsx`. Don't upgrade.
+- **`react-transition-group@4.4.5` is pinned** for React 19 compat via `mockingbird/ui/components/CSSTransitionCompat.tsx`. Don't upgrade.
 - **Build targets modern Chrome.** Vite defaults apply — no `@vitejs/plugin-legacy`, no dev-time esbuild downgrade, no manual polyfills. PostCSS is just Tailwind + autoprefixer.
 
-- **Pairing code verification:** Both skins display the fresh matching code and direct the user to confirm on the other device. The Car Thing has no pairing buttons or code-entry fields. Preserve discovery owners, ignore stale cancellation scoped by `request_id`, and recover pending prompts through `bluetooth.pairing.pending` on socket reconnect. Historical prompts without request ids remain display-only.
-
-### Android GPS notifications
-
-Android GPS guidance shares the Phone Notifications preference through `NavNotificationBridge` in both skins. Turning it off removes active guidance and suppresses further navigation banners using the same effective phone presentation gate as ordinary mirrored notifications.
+- **Pairing code verification:** Both skins display the fresh matching code and direct the user to confirm on the other device. The Car Thing has no pairing buttons or code-entry fields. Preserve discovery owners, ignore stale cancellation scoped by `request_id` and unrelated peers' pairing or connection success, and recover pending prompts through `bluetooth.pairing.pending` on socket reconnect. Historical prompts without request ids remain display-only.
 
 ### Phone app launch preference
 
-General > Open Phone App and Mockingbird Options > Auto Launch App share the daemon-backed `foregroundAppLaunchEnabled` preference. It defaults to foreground launch. `useAppLaunchSetting` reads `device.appLaunch.get` on connection and saves through `device.appLaunch.set`; never persist or restore this preference from browser localStorage. Disable the control until loaded and while saving, preserve the acknowledged value on failure, and display the error. Background mode retains phone data connections. General > Launch Spotify sits directly below Open Phone App. It is backed by the daemon `spotify` flag (`spotifyAppLaunchEnabled` in settings context), defaults on, and shares the same loading, saving, and error gating. Mockingbird mirrors it as Options > Launch Spotify.
+General > Open Phone App and Mockingbird Options > Auto Launch App share the daemon-backed `foregroundAppLaunchEnabled` preference. It defaults to foreground launch and has no subscription or connected-phone gate. `useAppLaunchSetting` reads `device.appLaunch.get` on connection and saves through `device.appLaunch.set`; never persist or restore this preference from browser localStorage. Disable the control until loaded and while saving, preserve the acknowledged value on failure, and display the error. Background mode retains phone data connections. General > Launch Spotify sits directly below Open Phone App. It is backed by the daemon `spotify` flag (`spotifyAppLaunchEnabled` in settings context), defaults on, and shares the same loading, saving, and error gating. Mockingbird mirrors it as Options > Launch Spotify.
 
 ### Minimal Clock
 

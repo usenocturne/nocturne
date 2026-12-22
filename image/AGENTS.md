@@ -42,6 +42,8 @@ The host-side suite covers release helper invariants such as bandaid floor versi
 
 **Factory reset is marker-based.** The daemon writes `/var/lib/nocturne/factory-reset.pending`, clears resettable state, persisted OTA and macOS connector metadata at runtime, and reboots. `nocturne-factory-reset.service` consumes the marker before daemon startup on the next boot as a retry-safe fallback. Preserve the bandaid overlay and `/var/lib/superbird` identity metadata.
 
+**Login banner.** The image's `/etc/motd` displays `DISTRO_VERSION` and uses the 14-digit `NOCTURNE_BUILD_ID` as its build code. Keep it aligned with the version stamped into image and SWU artifacts.
+
 **Prod OTA rootfs size is fixed to the A/B slot.** Existing devices have 516 MiB `root_a` and `root_b` partitions. `nocturne-prod-image.bb` forces the standalone ext4 to `SUPERBIRD_ROOT_PART_SIZE` before mkfs and asserts the exact byte count before zchunk conversion. Full and delta OTAs both derive from that artifact. Do not add `IMAGE_ROOTFS_EXTRA_SPACE`, grow the slots, or move the check after image conversions; a payload that no longer fits must fail during mkfs.
 
 **Mockingbird uses every Circular script variant.** `75-nocturne-circular.conf` assigns the otherwise unnamed Arabic, Cyrillic, Devanagari, Greek, and Hebrew Book/Bold files to `Circular Sp UI v3 T` during fontconfig scanning. Keep that mapping and the Latin Book/Bold files together. Mockingbird only requests weights 400 and 700, so Black variants are intentionally omitted from `SRC_URI`. `/var` is persistent across A/B updates, so `05-nocturne-ro-cachedir.conf` puts the authoritative fontconfig cache on the immutable rootfs ahead of the stale writable cache. Keep `${datadir}/fontconfig/cache` packaged with the font recipe.

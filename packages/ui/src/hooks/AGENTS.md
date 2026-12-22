@@ -2,7 +2,7 @@
 
 ## OVERVIEW
 
-18 custom hooks (9,716 lines total) forming the application's entire data/communication layer. All Spotify and daemon interaction flows through these hooks.
+Custom hooks forming the application's entire data/communication layer. All Spotify and daemon interaction flows through these hooks.
 
 ## ARCHITECTURE PATTERN
 
@@ -64,8 +64,6 @@ Hardware preset mappings are stored under `nocturne_presets:<bluetooth-address>`
 
 Save a complete main-UI preset with `setButtonMapping` rather than updating its fields independently. Whole-slot replacement prevents an album or playlist from inheriting stale `tracks` from a previous mix or Liked Songs fallback.
 
-Normalize Spotify context identities with `src/utils/spotifyContext.ts` before binding or enriching preset content. In particular, Liked Songs may arrive as a collection URI and older personalized yearly playlists may arrive as `spotify:user:<owner>:playlist:<id>`; neither should be parsed with a fixed segment index.
-
 ## CONVENTIONS
 
 - **Standalone exports alongside hooks**: Large hooks export both `useXxx()` hooks and `getXxxState()`/`subscribeXxxState()` standalone functions for use outside React components
@@ -86,7 +84,6 @@ Normalize Spotify context identities with `src/utils/spotifyContext.ts` before b
 - **Transitional covers**: a phone track change borrows the previous cover until its own arrives. Transitional items use a `spotify:pending:` URI without `is_spotify_pending`, so the 10 second placeholder fallback must test `isPendingSpotifyItem`; otherwise a cover that never arrives leaves the previous track's artwork up indefinitely.
 - **Spotify local files**: infer local identity from `spotify:local:` even when `is_local` is omitted. Replace `spotify:localfileimage:` with the not-playing asset, keep correlated pushed artwork under the real local URI, and preserve named artists or blob artwork across periodic polls only when that URI is unchanged or a same-title pending placeholder is resolving to it. When a resolved local file receives same-track iAP2 metadata, retain Spotify's progress and timestamp while the status is unchanged. If the status changes, re-anchor from Spotify's interpolated position instead of the iAP2 snapshot.
 - **Image fetch boundary**: `useSpotifyWebSocket.fetchImage` must return the local not-playing asset for `spotify:localfileimage:` and its accidentally HTTP-prefixed forms. Keep this final guard even when callers normalize URLs earlier because persisted presets can outlive a UI upgrade.
-- **Raw image data**: Spotify image responses and metadata can contain bare base64. Normalize recognized inline image signatures before treating a leading slash as a local path. A JPEG begins with `/9j/`; passing that value to an image element as-is creates an oversized kiosk HTTP request instead of displaying the image.
 - **Periodic Spotify state**: preserve the current complete named artist list when a player-state response for the exact same item URI has no usable artist names. If a sparse playing response resets progress to zero for that URI, keep the interpolated anchor unless the prior position was near the natural end. These rules apply to local files and canonical Spotify playback on any device, but never across a URI change.
 - **Spotify phone mirrors**: once resolved Spotify playback identifies a known non-smartphone device, ignore Spotify-named media updates from the connected phone (except the paused device handover below) before they can mutate item metadata, playback timing, pending transitions, or the update window. Preserve that device identity across sparse same-track states, and reject and clear mirrored artwork context as part of the same decision. Missing or `UNKNOWN` device types retain the cold-start metadata and artwork fallback; `SMARTPHONE` retains the local-file phone metadata and artwork path.
 - **Dormant phone sessions**: while actively playing canonical Spotify owns the UI, ignore paused or stopped named media events from another phone app. Android retains historical sessions after apps close. Playing/loading foreign media can take ownership, and pause/stop remains valid after phone media already owns the UI.
@@ -98,8 +95,6 @@ Normalize Spotify context identities with `src/utils/spotifyContext.ts` before b
 - **Cold library state**: `useSpotifyData` starts its initial profile and library batch only after the current monotonic `app.ready` generation. The profile response is the warmup probe, malformed required collection envelopes are retried, and failed required batches never publish `initialDataLoaded`. Radio is optional and falls back to its two offline mixes. Fast retries are bounded, followed by a slower same-generation recovery loop. A newer generation cancels the old RPCs before starting its own batch. Mockingbird uses the same parent loader with larger initial playlist, artist, and show limits. Do not weaken this to generic Bluetooth connectivity or cached Spotify auth because both can precede the companion route on a first iOS pairing.
 - **Native phone call state**: `usePhoneCalls` consumes only complete daemon snapshots, never sparse platform deltas. Key calls by both `device` and `callId`, query `phone.calls.get` only after Android or iOS `app.ready` establishes a usable phone route, and block duplicate actions until the phone changes or ends the ringing call.
 - **Strict Nocturne+ access**: Use `hasStrictNocturnePlusAccess` for phone calls and notification presentation. It requires `entitlementsVerified === true` before accepting an admin grant or an active subscription. Do not substitute `hasPhoneAccess`, which intentionally includes lifetime access for other product surfaces.
-
-- **Pairing code verification:** Both skins display the fresh matching code and direct the user to confirm on the other device. The Car Thing has no pairing buttons or code-entry fields. Preserve discovery owners, ignore stale cancellation scoped by `request_id` and unrelated peers' pairing or connection success, and recover pending prompts through `bluetooth.pairing.pending` on socket reconnect. Historical prompts without request ids remain display-only.
 
 OTA discovery and installation belong to `contexts/OTAContext.tsx`. The unused legacy `device.ota.*` hook has been removed; keep one update lifecycle.
 

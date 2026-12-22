@@ -1,6 +1,9 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { extractColorsFromImageUrl } from "../utils/colorExtractor";
-import { normalizeInlineImageSource } from "../utils/imageSource";
+import {
+  normalizeInlineImageSource,
+  toPreviewImageUrl,
+} from "../utils/imageSource";
 import { useImageLoader } from "./useImageLoader";
 
 const DEFAULT_HEX_COLORS = ["#191414", "#191414", "#191414", "#191414"];
@@ -280,8 +283,65 @@ export const createGradientRequestTracker = () => {
   };
 };
 
+const coverSetsBackground = (
+  imageSection: string | null,
+  activeSection: string | null,
+) =>
+  !imageSection ||
+  imageSection === activeSection ||
+  imageSection === "nowPlaying" ||
+  activeSection === "nowPlaying" ||
+  ["album", "playlist", "artist", "mix", "liked-songs"].includes(imageSection);
+
+type LoadCover = (
+  url: string,
+  priority: number,
+  extractColors: boolean,
+) => Promise<{ colors?: string[] | null }>;
+
+/**
+ * Resolves with the full cover's colors. Until they arrive, the 64 px album
+ * cover's colors go to `onPreviewColors`, and they are kept if the full fails.
+ */
+export const loadCoverColors = async ({
+  url,
+  loadCover,
+  isCached,
+  onPreviewColors,
+}: {
+  url: string;
+  loadCover: LoadCover;
+  isCached: (url: string) => boolean;
+  onPreviewColors: (colors: string[]) => void;
+}): Promise<string[] | null> => {
+  const previewUrl = isCached(url) ? null : toPreviewImageUrl(url);
+  if (!previewUrl) return (await loadCover(url, 1, true)).colors ?? null;
+
+  let hasFullColors = false;
+  const previewColors = loadCover(previewUrl, 1, true).then(
+    ({ colors }) => {
+      if (colors && !hasFullColors) onPreviewColors(colors);
+      return colors ?? null;
+    },
+    (error) => {
+      console.warn("Failed to load gradient preview:", error);
+      return null;
+    },
+  );
+
+  try {
+    const { colors } = await loadCover(url, 1, true);
+    hasFullColors = Boolean(colors);
+    return colors ?? (await previewColors);
+  } catch (error) {
+    const colors = await previewColors;
+    if (colors) return colors;
+    throw error;
+  }
+};
+
 export function useGradientTransition(activeSection: string | null) {
-  const { loadImage } = useImageLoader();
+  const { loadImage, isImageCached } = useImageLoader();
   const [currentGradientHexColors, setCurrentGradientHexColors] =
     useState(DEFAULT_HEX_COLORS);
   const [sectionGradients, setSectionGradients] = useState<
@@ -402,8 +462,26 @@ export function useGradientTransition(activeSection: string | null) {
             if (isLocalUrl) {
               extracted = await extractColorsFromImageUrl(normalizedImageUrl);
             } else {
-              const imageResult = await loadImage(normalizedImageUrl, 1, true);
-              extracted = imageResult.colors;
+              extracted = await loadCoverColors({
+                url: normalizedImageUrl,
+                loadCover: loadImage,
+                isCached: (url) => Boolean(cached) || isImageCached(url),
+                onPreviewColors: (colors) => {
+                  if (!requestTrackerRef.current.isCurrent(gradientRequest)) {
+                    return;
+                  }
+                  const previewColors = filterColors(colors);
+                  if (imageSection) {
+                    setSectionGradients((prev) => ({
+                      ...prev,
+                      [imageSection]: previewColors,
+                    }));
+                  }
+                  if (coverSetsBackground(imageSection, activeSection)) {
+                    setCurrentGradientHexColors(previewColors);
+                  }
+                },
+              });
             }
 
             if (!extracted) {
@@ -467,14 +545,10 @@ export function useGradientTransition(activeSection: string | null) {
           shouldUpdateGlobalGradient = true;
         else if (!imageSection) shouldUpdateGlobalGradient = true;
       } else {
-        shouldUpdateGlobalGradient =
-          !imageSection ||
-          imageSection === activeSection ||
-          imageSection === "nowPlaying" ||
-          (activeSection === "nowPlaying" && !!imageSection) ||
-          ["album", "playlist", "artist", "mix", "liked-songs"].includes(
-            imageSection,
-          );
+        shouldUpdateGlobalGradient = coverSetsBackground(
+          imageSection,
+          activeSection,
+        );
       }
 
       if (shouldUpdateGlobalGradient) {
@@ -492,7 +566,7 @@ export function useGradientTransition(activeSection: string | null) {
       ) {
       }
     },
-    [activeSection, loadImage],
+    [activeSection, loadImage, isImageCached],
   );
 
   return {

@@ -28,6 +28,7 @@ import ButtonMappingOverlay from "../common/overlays/ButtonMappingOverlay";
 import ScrollingText from "../common/ScrollingText";
 import SpotifyImage from "../common/SpotifyImage";
 import { extractColorsFromImage } from "../../utils/colorExtractor";
+import { toPreviewImageUrl } from "../../utils/imageSource";
 import {
   getQueueSwipePresentation,
   hasQueueSwipeMoved,
@@ -242,6 +243,15 @@ const ContentView = ({
     }),
     [],
   );
+
+  const coverUrl = content?.images?.[1]?.url || content?.images?.[0]?.url;
+  const previewedCoverUrl = toPreviewImageUrl(coverUrl) ? coverUrl : null;
+
+  useEffect(() => {
+    if (previewedCoverUrl) {
+      updateGradientColors?.(previewedCoverUrl, contentType);
+    }
+  }, [previewedCoverUrl, updateGradientColors, contentType]);
 
   const handleColorsExtracted = useCallback(
     (colors: string[]) => {
