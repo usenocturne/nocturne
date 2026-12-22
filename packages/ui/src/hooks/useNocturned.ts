@@ -499,6 +499,24 @@ const hasLiveBtSessionEvidence = (address: string) =>
   btActiveSessions.has(address) ||
   (lastAppReadyAt > 0 && lastAppReadyAt >= lastBtSessionClosedAt);
 
+export const selectLiveBtSession = (
+  sessions: Iterable<string>,
+  lastAddress: string | null,
+) => {
+  const addresses = [...sessions];
+  if (lastAddress && addresses.includes(lastAddress)) return lastAddress;
+  return addresses.at(-1) ?? null;
+};
+
+const adoptLiveBtSession = () => {
+  const lastAddress = localStorage.getItem("lastConnectedBluetoothDevice");
+  const liveAddress = selectLiveBtSession(btActiveSessions, lastAddress);
+  if (liveAddress && liveAddress !== lastAddress) {
+    localStorage.setItem("lastConnectedBluetoothDevice", liveAddress);
+  }
+  return liveAddress;
+};
+
 const getDevicesFromListResponse = (value: unknown): BluetoothDevice[] => {
   const response = asUnknownRecord(value);
   const result = asUnknownRecord(response?.result);
@@ -1650,7 +1668,7 @@ const startBtReconnectWatchdog = () => {
       return;
     }
 
-    if (hasLiveBtSessionEvidence(lastDeviceAddress)) {
+    if (adoptLiveBtSession() || hasLiveBtSessionEvidence(lastDeviceAddress)) {
       return;
     }
     btReconnectCancelled = false;
@@ -1699,6 +1717,7 @@ export async function attemptBtReconnect() {
     }
 
     const deviceAddress =
+      adoptLiveBtSession() ||
       getNextBtReconnectAddress(devices, lastDeviceAddress) ||
       (!fetchedDevices ? lastDeviceAddress : null);
 
@@ -1864,6 +1883,10 @@ const handleBluetoothSingletonMessage = (data: WsMessage) => {
       return;
     }
     lastBtLinkDownAt = Date.now();
+    if (adoptLiveBtSession()) {
+      completeBtReconnectSuccess();
+      return;
+    }
     const reconnectWasActive =
       btReconnectInProgress || btReconnectTimer || btReconnectSettleDevice;
     if (btReconnectSettleDevice === ev.device) {
