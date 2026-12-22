@@ -2,7 +2,10 @@ import {
   getGlobalWebSocket,
   addGlobalWsListener,
 } from "../../../hooks/useNocturned";
-import { normalizeInlineImageSource } from "../../../utils/imageSource";
+import {
+  normalizeInlineImageSource,
+  toDisplaySizedImageUrl,
+} from "../../../utils/imageSource";
 
 const MAX_CACHE_SIZE = 100;
 const CACHE_TTL_MS = 5 * 60 * 1000;
@@ -140,7 +143,9 @@ function fetchSingleImage(url: string): Promise<string | null> {
           type: "request",
           id,
           method: "spotify.image.fetch",
-          params: /** @type {SpotifyImageFetchRequest} */ { url },
+          params: /** @type {SpotifyImageFetchRequest} */ {
+            url: toDisplaySizedImageUrl(url),
+          },
         }),
       );
     } catch (err) {

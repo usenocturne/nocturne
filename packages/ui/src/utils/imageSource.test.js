@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import {
   imageDataStringToSource,
   normalizeInlineImageSource,
+  toDisplaySizedImageUrl,
 } from "./imageSource";
 
 describe("image source normalization", () => {
@@ -35,5 +36,25 @@ describe("image source normalization", () => {
     expect(imageDataStringToSource("https://i.scdn.co/image/cover")).toBe(
       "https://i.scdn.co/image/cover",
     );
+  });
+});
+
+describe("display-sized Spotify covers", () => {
+  it("requests the 300 px album cover instead of the 640 px one", () => {
+    expect(
+      toDisplaySizedImageUrl(
+        "https://i.scdn.co/image/ab67616d0000b273db3c4c37735a6bd7fcadbc33",
+      ),
+    ).toBe("https://i.scdn.co/image/ab67616d00001e02db3c4c37735a6bd7fcadbc33");
+  });
+
+  it("leaves smaller covers and other artwork unchanged", () => {
+    for (const url of [
+      "https://i.scdn.co/image/ab67616d00001e02db3c4c37735a6bd7fcadbc33",
+      "https://i.scdn.co/image/ab6765630000ba8a81f07e1ead0317ee3c285bfa",
+      "https://mosaic.scdn.co/640/ab67616d0000b273db3c4c37735a6bd7fcadbc33",
+    ]) {
+      expect(toDisplaySizedImageUrl(url)).toBe(url);
+    }
   });
 });

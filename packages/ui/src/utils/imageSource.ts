@@ -38,3 +38,11 @@ export const imageDataStringToSource = (imageData: string): string => {
 
   return `data:image/jpeg;base64,${imageData}`;
 };
+
+/**
+ * Nothing on screen draws a cover above 280 px, so ask for Spotify's 300 px
+ * album cover instead of the 640 px one, which is about four times larger to
+ * send over Bluetooth.
+ */
+export const toDisplaySizedImageUrl = (url: string): string =>
+  url.replace("/image/ab67616d0000b273", "/image/ab67616d00001e02");

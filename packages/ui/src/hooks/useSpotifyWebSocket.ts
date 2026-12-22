@@ -1,5 +1,6 @@
 import { useState, useCallback, useRef, useEffect } from "react";
 import { getErrorMessage } from "../utils/helpers";
+import { toDisplaySizedImageUrl } from "../utils/imageSource";
 import type { WsResponse } from "../types";
 import {
   dispatchSpotifyRequest,
@@ -1023,7 +1024,11 @@ export function useSpotifyWebSocket() {
 
       return withSpotifyImageDeadline(
         (requestSignal) =>
-          sendSpotifyCommand("spotify.image.fetch", { url }, requestSignal),
+          sendSpotifyCommand(
+            "spotify.image.fetch",
+            { url: toDisplaySizedImageUrl(url) },
+            requestSignal,
+          ),
         signal,
         SPOTIFY_IMAGE_FETCH_TIMEOUT_MS,
       );
