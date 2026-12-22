@@ -5,11 +5,17 @@ on:
   pull_request:
     paths:
       - "packages/ui/**"
+      - "package.json"
+      - "bun.lock"
+      - "crates/shared/generated/ts/**"
       - ".github/workflows/ui-build.yml"
   push:
     branches: [main]
     paths:
       - "packages/ui/**"
+      - "package.json"
+      - "bun.lock"
+      - "crates/shared/generated/ts/**"
       - ".github/workflows/ui-build.yml"
 
 jobs:
@@ -27,10 +33,16 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version-file: package.json
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
+
+      - name: Check types and formatting
+        run: bun run lint-check
+
+      - name: Run tests
+        run: bun test
 
       - name: Build project
         run: bun run build
