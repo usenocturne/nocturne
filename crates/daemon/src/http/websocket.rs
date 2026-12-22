@@ -1,6 +1,7 @@
 use crate::app::{AppMessage, AppMessagePriority};
 use crate::error::Result;
 use crate::hardware::ImageCache;
+use crate::http::image_fetch::PendingImageFetches;
 use crate::ota::slots;
 use crate::system::ab;
 use bytes::Bytes;
@@ -11,11 +12,11 @@ use libnocturne::generated::media_control::MediaNowPlayingUpdateEvent;
 use libnocturne::generated::spotify::*;
 use libnocturne::generated::voice::VoiceWakewordStateEvent;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Mutex, RwLock};
 use tokio_tungstenite::{accept_async, tungstenite::Message, WebSocketStream};
@@ -495,7 +496,7 @@ pub struct WebSocketServer {
     app_manager_tx: mpsc::UnboundedSender<AppMessage>,
     port: u16,
     image_cache: Arc<Mutex<ImageCache>>,
-    pending_image_fetches: Arc<RwLock<HashSet<String>>>,
+    pending_image_fetches: Mutex<PendingImageFetches>,
     app_ready_registry: Arc<RwLock<AppReadyRegistry>>,
     last_wakeword_state: Arc<RwLock<Option<bool>>>,
     last_playback_active: Arc<AtomicBool>,
@@ -541,7 +542,7 @@ impl WebSocketServer {
             app_manager_tx,
             port,
             image_cache,
-            pending_image_fetches: Arc::new(RwLock::new(HashSet::new())),
+            pending_image_fetches: Mutex::new(PendingImageFetches::default()),
             app_ready_registry: Arc::new(RwLock::new(AppReadyRegistry::default())),
             last_wakeword_state: Arc::new(RwLock::new(None)),
             last_playback_active: Arc::new(AtomicBool::new(false)),
@@ -596,49 +597,44 @@ impl WebSocketServer {
         .await;
     }
 
-    pub async fn track_image_fetch(&self, request_id: String) {
-        let mut pending = self.pending_image_fetches.write().await;
-        pending.insert(request_id);
+    /// Answers every request waiting for `url` with the companion's result.
+    pub async fn complete_image_fetch(
+        &self,
+        url: &str,
+        request_id: &str,
+        result: serde_json::Value,
+    ) {
+        let request_ids = self
+            .pending_image_fetches
+            .lock()
+            .await
+            .complete(url, request_id);
+        for request_id in request_ids {
+            self.send_response(request_id, result.clone()).await;
+        }
     }
 
-    pub async fn untrack_image_fetch(&self, request_id: &str) {
-        let mut pending = self.pending_image_fetches.write().await;
-        pending.remove(request_id);
+    pub async fn fail_image_fetch(&self, request_id: &str, error: String) {
+        let request_ids = self.pending_image_fetches.lock().await.fail(request_id);
+        for request_id in request_ids {
+            self.send_error(request_id, error.clone()).await;
+        }
     }
 
-    pub async fn cancel_all_pending_image_fetches(&self) {
-        let pending_ids: Vec<String> = {
-            let mut pending = self.pending_image_fetches.write().await;
-            pending.drain().collect()
-        };
-
-        if pending_ids.is_empty() {
+    /// Fails fetches whose app session is gone so a new session never waits on them.
+    pub async fn fail_image_fetches_for_route(&self, route: &str) {
+        let request_ids = self.pending_image_fetches.lock().await.fail_route(route);
+        if request_ids.is_empty() {
             return;
         }
-
         info!(
-            "Cancelling {} pending image fetch request(s) due to artwork event",
-            pending_ids.len()
+            route,
+            count = request_ids.len(),
+            "Failing image fetches from a closed app session"
         );
-
-        let connections = self.connections.read().await;
-        for request_id in pending_ids {
-            let response = WebSocketMessage::Response {
-                id: request_id.clone(),
-                result: serde_json::json!({
-                    "cancelled": true,
-                    "reason": "artwork_event_received"
-                }),
-            };
-
-            for conn in connections.values() {
-                conn.enqueue(response.clone());
-            }
-
-            debug!(
-                "Sent cancelled response for image fetch request {}",
-                request_id
-            );
+        for request_id in request_ids {
+            self.send_error(request_id, "Phone app session closed".to_string())
+                .await;
         }
     }
 
@@ -1744,9 +1740,13 @@ impl WebSocketServer {
                 if is_image_fetch {
                     let request: SpotifyImageFetchRequest = Self::decode_params(params.clone())?;
                     debug!("Image fetch request for URL: {}", request.url);
-                    let cache = self.image_cache.lock().await;
+                    // Held across the lookup: results are cached before they clear the
+                    // pending entry, so a request always finds one or the other.
+                    let mut pending_fetches = self.pending_image_fetches.lock().await;
+                    let cached = self.image_cache.lock().await.get(&request.url).await;
 
-                    if let Some(base64_data) = cache.get(&request.url).await {
+                    if let Some(base64_data) = cached {
+                        drop(pending_fetches);
                         debug!(
                             "CACHE HIT - Returning cached image for URL: {}",
                             request.url
@@ -1764,11 +1764,21 @@ impl WebSocketServer {
                         return Ok(());
                     }
 
+                    if !pending_fetches.register(
+                        &request.url,
+                        &id,
+                        active_app.route.as_deref(),
+                        Instant::now(),
+                    ) {
+                        debug!("Joining in-flight image fetch for URL: {}", request.url);
+                        return Ok(());
+                    }
+                    drop(pending_fetches);
+
                     info!(
-                        "CACHE MISS - Forwarding image fetch to iPhone for URL: {}",
+                        "CACHE MISS - Forwarding image fetch to phone for URL: {}",
                         request.url
                     );
-                    self.track_image_fetch(id.clone()).await;
                 }
 
                 let mut app_request = serde_json::json!({
@@ -1800,6 +1810,7 @@ impl WebSocketServer {
     }
 
     pub async fn clear_app_ready_for_route(&self, route: &str) {
+        self.fail_image_fetches_for_route(route).await;
         let (was_active, promoted) = {
             let mut registry = self.app_ready_registry.write().await;
             let was_active = registry.is_active(route);
@@ -1952,6 +1963,61 @@ mod tests {
             assert_eq!(id, expected);
         }
         assert!(slow_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn repeated_image_requests_share_one_companion_fetch() {
+        let (app_tx, mut app_rx) = mpsc::unbounded_channel();
+        let cache_dir = std::env::temp_dir().join(format!("nocturne-images-{}", Uuid::new_v4()));
+        let server = WebSocketServer::new(
+            app_tx,
+            0,
+            Arc::new(Mutex::new(ImageCache::with_dir(cache_dir))),
+        );
+        let (tx, mut rx) = mpsc::channel(8);
+        server.connections.write().await.insert(
+            "client".into(),
+            WebSocketConnection {
+                id: "client".into(),
+                addr: "127.0.0.1:1234".parse().unwrap(),
+                tx,
+                disconnect: CancellationToken::new(),
+            },
+        );
+        server.app_ready_registry.write().await.register(
+            Some("iap2:phone"),
+            None,
+            serde_json::json!({ "platform": "ios" }),
+        );
+
+        let url = "https://i.scdn.co/image/cover";
+        for id in ["first", "second"] {
+            server
+                .handle_incoming_message(
+                    &serde_json::json!({
+                        "type": "request",
+                        "id": id,
+                        "method": "spotify.image.fetch",
+                        "params": { "url": url },
+                    })
+                    .to_string(),
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(app_rx.try_recv().unwrap().id, "first");
+        assert!(app_rx.try_recv().is_err());
+
+        server
+            .complete_image_fetch(url, "first", serde_json::json!({ "data": "cover" }))
+            .await;
+        for expected in ["first", "second"] {
+            let WebSocketMessage::Response { id, result } = rx.try_recv().unwrap() else {
+                panic!("expected image response");
+            };
+            assert_eq!(id, expected);
+            assert_eq!(result["data"], "cover");
+        }
     }
 
     #[tokio::test]

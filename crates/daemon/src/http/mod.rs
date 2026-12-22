@@ -1,5 +1,6 @@
 //! HTTP and WebSocket servers exposed by the daemon.
 
+mod image_fetch;
 pub mod webapp;
 pub mod websocket;
 

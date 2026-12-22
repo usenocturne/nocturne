@@ -2116,38 +2116,38 @@ impl MsgPackProtocolHandler {
                         "IMAGE_RESPONSE: Processing image fetch result for request {} URL: {}",
                         id, url
                     );
+                    self.websocket_message_ids.remove(&id);
 
-                    if let Some(ws_server) = &self.websocket_server {
-                        let ws_server = Arc::clone(ws_server);
-                        let request_id = id.clone();
-                        tokio::spawn(async move {
-                            ws_server.untrack_image_fetch(&request_id).await;
-                        });
-                    }
-
-                    if let Some(image_cache) = &self.image_cache {
-                        if let Some(data) = result.get("data").and_then(|d| d.as_str()) {
-                            let cache = Arc::clone(image_cache);
-                            let url_clone = url.clone();
-                            let data_clone = data.to_string();
-                            let data_len = data.len();
-
-                            tokio::spawn(async move {
-                                let cache = cache.lock().await;
-                                if let Err(e) = cache.put(&url_clone, data_clone).await {
-                                    error!(
+                    let image_cache = self.image_cache.clone();
+                    let ws_server = self.websocket_server.clone();
+                    tokio::spawn(async move {
+                        if let Some(data) = result.get("data").and_then(|data| data.as_str()) {
+                            if let Some(image_cache) = image_cache {
+                                let cache = image_cache.lock().await;
+                                match cache.put(&url, data.to_string()).await {
+                                    Ok(()) => info!(
+                                        "IMAGE_RESPONSE: Successfully cached image for {} ({} bytes base64)",
+                                        url,
+                                        data.len()
+                                    ),
+                                    Err(e) => error!(
                                         "IMAGE_RESPONSE: Failed to cache image for {}: {}",
-                                        url_clone, e
-                                    );
-                                } else {
-                                    info!("IMAGE_RESPONSE: Successfully cached image for {} ({} bytes base64)", url_clone, data_len);
+                                        url, e
+                                    ),
                                 }
-                            });
+                            }
                         } else {
                             warn!("IMAGE_RESPONSE: Result for {} has no 'data' field", id);
                         }
-                    }
-                } else if !id.is_empty() && result.get("data").is_some() {
+
+                        if let Some(ws_server) = ws_server {
+                            ws_server.complete_image_fetch(&url, &id, result).await;
+                        }
+                    });
+                    return Ok(None);
+                }
+
+                if !id.is_empty() && result.get("data").is_some() {
                     warn!("IMAGE_RESPONSE: Received result with 'data' field but request {} not tracked as image request!", id);
                 }
 
@@ -2185,6 +2185,16 @@ impl MsgPackProtocolHandler {
                         let _ = tx.send(serde_json::json!({ "__error": error.clone() }));
                         return Ok(None);
                     }
+                }
+
+                if self.pending_image_requests.remove(&id).is_some() {
+                    self.websocket_message_ids.remove(&id);
+                    if let Some(ws_server) = self.websocket_server.clone() {
+                        tokio::spawn(async move {
+                            ws_server.fail_image_fetch(&id, error).await;
+                        });
+                    }
+                    return Ok(None);
                 }
 
                 if self.websocket_message_ids.contains(&id) {

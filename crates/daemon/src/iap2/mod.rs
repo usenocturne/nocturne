@@ -862,6 +862,11 @@ async fn handle_session_event(
         } => {
             let local_session_id = allocate_local_session_id(next_local_session_id);
             info!(stream_id, protocol_id, local_session_id, "EA stream opened");
+            if let Some(ws_server) = websocket_server {
+                ws_server
+                    .fail_image_fetches_for_route(&format!("iap2:{device_address}"))
+                    .await;
+            }
             app_manager.create_session(local_session_id, NOCTURNE_EA_PROTOCOL.to_string())?;
             send_daemon_ready(local_session_id, Some(&outbound)).await;
             *active_ea = Some(ActiveEaStream {
@@ -888,7 +893,6 @@ async fn handle_session_event(
                 "Artwork transfer complete"
             );
             if let Some(ws_server) = websocket_server {
-                ws_server.cancel_all_pending_image_fetches().await;
                 let event = MediaNowPlayingArtworkEvent {
                     data: base64::engine::general_purpose::STANDARD.encode(bytes),
                     content_type: "image/jpeg".to_string(),
@@ -1178,9 +1182,12 @@ async fn handle_websocket_message_new(
         }
     } else if let Some(ws_server) = websocket_server {
         warn!("No active EA stream to route WebSocket message");
-        ws_server
-            .send_error(message.id.clone(), "No active EA session".to_string())
-            .await;
+        let error = "No active EA session".to_string();
+        if method == "spotify.image.fetch" {
+            ws_server.fail_image_fetch(&message.id, error).await;
+        } else {
+            ws_server.send_error(message.id.clone(), error).await;
+        }
     }
 
     Ok(())
