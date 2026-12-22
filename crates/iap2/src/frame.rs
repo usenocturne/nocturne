@@ -191,8 +191,11 @@ impl Lsp {
     pub fn accessory_default() -> Self {
         Self {
             version: 1,
-            max_outgoing: 32,
-            max_len: 4096,
+            // The iPhone queues a full window at once and starts every packet's
+            // retransmission timer immediately, so 16 KiB must drain well within
+            // the timeout. Links as slow as 6 KB/s have been measured.
+            max_outgoing: 8,
+            max_len: 2048,
             retransmission_timeout_ms: 6000,
             ack_timeout_ms: 3000,
             max_retransmissions: 30,
@@ -475,8 +478,8 @@ mod tests {
     #[test]
     fn accessory_default_uses_production_link_window() {
         let lsp = Lsp::accessory_default();
-        assert_eq!(lsp.max_outgoing, 32);
-        assert_eq!(lsp.max_len, 4096);
+        assert_eq!(lsp.max_outgoing, 8);
+        assert_eq!(lsp.max_len, 2048);
         assert_eq!(lsp.max_ack, 3);
     }
 
