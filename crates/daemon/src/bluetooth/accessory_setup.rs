@@ -7,7 +7,7 @@
 //! - A connectable LE advertisement carrying the bootstrap service UUID as
 //!   service data — not a service-UUID list; AccessorySetupKit and
 //!   CoreBluetooth match service-data UUIDs all the same, and this is the
-//!   shape the shipped iOS app was validated against — plus the device name
+//!   shape the shipped iOS app was validated against, plus the device name
 //!   for the picker's discovered-accessory label. The advertisement is
 //!   registered while the adapter is discoverable, including an explicit
 //!   pairing window with an existing LE link, or while a bonded peer needs to
@@ -28,7 +28,7 @@
 //! its Info.plist); do not change either side without the other.
 
 use bluer::{
-    adv::{Advertisement, Feature, Type},
+    adv::{Advertisement, Type},
     gatt::local::{Application, ApplicationHandle, Characteristic, CharacteristicRead, Service},
     Adapter, AdapterEvent, AdapterProperty, Uuid,
 };
@@ -41,7 +41,7 @@ use dbus::{
 };
 use dbus_crossroads::{Crossroads, IfaceBuilder, IfaceToken};
 use futures::{FutureExt, Stream, StreamExt};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -55,9 +55,14 @@ pub const ACCESSORY_SETUP_SERVICE: Uuid = Uuid::from_u128(0xc0afc129_0068_48df_a
 pub const ACCESSORY_SETUP_CHARACTERISTIC: Uuid =
     Uuid::from_u128(0xfffb2ace_8c85_4ca2_9096_77831dfc84a6);
 
-/// Marker payload carried as advertisement service data under
-/// [`ACCESSORY_SETUP_SERVICE`].
-const SERVICE_DATA: &[u8] = b"NOCT";
+/// Marker that starts the advertisement service data under
+/// [`ACCESSORY_SETUP_SERVICE`]. The companion apps match on this prefix.
+const SERVICE_DATA_MARKER: &[u8] = b"NOCT";
+
+/// Length of the serial suffix in `Nocturne (XXXX)`. The primary advertisement
+/// holds 31 bytes: flags (3) plus service data (2 + 16-byte UUID + marker (4) +
+/// suffix (4)) use 29, which leaves no room for the TX power field (3).
+const NAME_SUFFIX_LEN: usize = 4;
 
 /// Advertising interval. BlueZ's 1.28 s default is far too slow for
 /// AccessorySetupKit: the picker then rarely wins a scan-response exchange
@@ -157,11 +162,29 @@ impl Drop for AccessorySetupBootstrap {
     }
 }
 
+/// Appends the serial suffix from `Nocturne (XXXX)` to the marker. The local name
+/// only fits in the scan response, and iOS gives the app the first packet alone,
+/// so the app needs the suffix here to name the accessory.
+fn advertisement_service_data(device_name: &str) -> Vec<u8> {
+    let mut data = SERVICE_DATA_MARKER.to_vec();
+    let suffix = device_name
+        .strip_suffix(')')
+        .and_then(|name| name.rsplit_once('('))
+        .map(|(_, suffix)| suffix.as_bytes())
+        .filter(|suffix| suffix.len() == NAME_SUFFIX_LEN);
+    if let Some(suffix) = suffix {
+        data.extend_from_slice(suffix);
+    }
+    data
+}
+
 fn accessory_advertisement(device_name: &str) -> Advertisement {
     Advertisement {
         advertisement_type: Type::Peripheral,
-        service_data: BTreeMap::from([(ACCESSORY_SETUP_SERVICE, SERVICE_DATA.to_vec())]),
-        system_includes: BTreeSet::from([Feature::TxPower]),
+        service_data: BTreeMap::from([(
+            ACCESSORY_SETUP_SERVICE,
+            advertisement_service_data(device_name),
+        )]),
         local_name: Some(device_name.to_string()),
         min_interval: Some(ADV_MIN_INTERVAL),
         max_interval: Some(ADV_MAX_INTERVAL),
@@ -745,13 +768,19 @@ mod tests {
         assert_eq!(advertisement.advertisement_type, Type::Peripheral);
         assert_eq!(
             advertisement.service_data.get(&ACCESSORY_SETUP_SERVICE),
-            Some(&SERVICE_DATA.to_vec())
+            Some(&b"NOCTQ01S".to_vec())
         );
         assert_eq!(advertisement.discoverable, None);
         assert_eq!(advertisement.local_name.as_deref(), Some("Nocturne (Q01S)"));
         assert_eq!(advertisement.min_interval, Some(ADV_MIN_INTERVAL));
         assert_eq!(advertisement.max_interval, Some(ADV_MAX_INTERVAL));
-        assert!(advertisement.system_includes.contains(&Feature::TxPower));
+        assert!(advertisement.system_includes.is_empty());
+    }
+
+    #[test]
+    fn service_data_omits_the_suffix_when_the_serial_is_unknown() {
+        assert_eq!(advertisement_service_data("Nocturne"), b"NOCT");
+        assert_eq!(advertisement_service_data("Nocturne (1)"), b"NOCT");
     }
 
     #[test]
