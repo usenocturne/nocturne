@@ -5,6 +5,7 @@ import {
 import {
   normalizeInlineImageSource,
   toDisplaySizedImageUrl,
+  toPreviewImageUrl,
 } from "../../../utils/imageSource";
 
 const MAX_CACHE_SIZE = 100;
@@ -213,6 +214,16 @@ export function resolveImageUrl(
 
   pending.set(url, promise);
   return promise;
+}
+
+/** Skips the queue so the preview can arrive while the full cover is loading. */
+export function resolvePreviewImageUrl(
+  url: string | null | undefined,
+): Promise<string | null> {
+  const previewUrl = toPreviewImageUrl(url);
+  if (!previewUrl) return Promise.resolve(null);
+  const cached = getCachedImageUrl(previewUrl);
+  return cached ? Promise.resolve(cached) : fetchSingleImage(previewUrl);
 }
 
 export function getCachedImageUrl(

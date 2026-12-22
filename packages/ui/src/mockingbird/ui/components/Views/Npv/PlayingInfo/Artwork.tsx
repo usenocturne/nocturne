@@ -72,6 +72,7 @@ const Artwork = ({
                 imageId={track.image_uri}
                 onClick={uiState.handleArtworkClick}
                 dataTestId="npv-artwork"
+                showPreview={true}
               />
             </div>
           </CSSTransition>

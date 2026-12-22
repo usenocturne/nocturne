@@ -5,6 +5,7 @@ import type { SpotifyImage as SpotifyImageEntry } from "../../types";
 import {
   imageDataStringToSource,
   normalizeInlineImageSource,
+  toPreviewImageUrl,
 } from "../../utils/imageSource";
 
 type ImageData = string | ArrayBuffer | Uint8Array;
@@ -72,6 +73,7 @@ interface SpotifyImageProps extends Omit<
   skipFetchWhenNowPlaying?: boolean;
   isReceivingNowPlayingUpdates?: boolean;
   disableSpotifyFetch?: boolean;
+  showPreview?: boolean;
 }
 export default function SpotifyImage({
   images,
@@ -89,6 +91,7 @@ export default function SpotifyImage({
   skipFetchWhenNowPlaying = false,
   isReceivingNowPlayingUpdates = false,
   disableSpotifyFetch = false,
+  showPreview = false,
   ...props
 }: SpotifyImageProps) {
   const {
@@ -96,9 +99,14 @@ export default function SpotifyImage({
     getImageSize,
     addUrlListener,
     hasImageFailed,
+    isImageCached,
+    loadPreview,
     isSpotifyReady,
   } = useImageLoader({ subscribe: false });
   const [currentSrc, setCurrentSrc] = useState<string>(fallbackSrc);
+  const [preview, setPreview] = useState<{ url: string; src: string } | null>(
+    null,
+  );
   const [isLoading, setIsLoading] = useState(false);
   const [hasError, setHasError] = useState(false);
   const [, forceUpdate] = useState({});
@@ -109,6 +117,8 @@ export default function SpotifyImage({
   const loadedUrlRef = useRef<string | null>(null);
   const staleGraceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const activeLoadCancelRef = useRef<(() => void) | null>(null);
+  const fullCoverUrlRef = useRef<string | null>(null);
+  const previewAbortRef = useRef<AbortController | null>(null);
 
   const clearStaleGraceTimer = useCallback(() => {
     if (staleGraceTimerRef.current) {
@@ -122,6 +132,11 @@ export default function SpotifyImage({
       ? images
       : getImageSize(images, preferredSizeIndex);
   const imageUrl = normalizeInlineImageSource(selectedImageUrl);
+  const previewUrl =
+    showPreview && !disableSpotifyFetch && !useDirectUrl
+      ? toPreviewImageUrl(imageUrl)
+      : null;
+  const previewSrc = preview?.url === imageUrl ? preview?.src : null;
 
   useEffect(() => {
     if (!imageUrl) {
@@ -310,7 +325,10 @@ export default function SpotifyImage({
         cleanupBlobUrl();
         blobUrlRef.current = blobUrl;
         loadedUrlRef.current = imageUrl;
+        fullCoverUrlRef.current = imageUrl;
         setCurrentSrc(blobUrl);
+        previewAbortRef.current?.abort();
+        setPreview(null);
 
         if (onLoad) {
           onLoad();
@@ -417,6 +435,37 @@ export default function SpotifyImage({
 
   useEffect(() => {
     if (
+      !previewUrl ||
+      !imageUrl ||
+      !isSpotifyReady ||
+      isImageCached(imageUrl) ||
+      fullCoverUrlRef.current === imageUrl
+    ) {
+      return undefined;
+    }
+
+    const abortController = new AbortController();
+    previewAbortRef.current = abortController;
+    loadPreview(previewUrl, abortController.signal)
+      .then((data) => {
+        if (data && !abortController.signal.aborted) {
+          setPreview({ url: imageUrl, src: imageDataStringToSource(data) });
+        }
+      })
+      .catch((error) => {
+        if (!abortController.signal.aborted) {
+          console.warn("Failed to load artwork preview:", error);
+        }
+      });
+
+    return () => {
+      abortController.abort();
+      setPreview(null);
+    };
+  }, [previewUrl, imageUrl, isSpotifyReady, isImageCached, loadPreview]);
+
+  useEffect(() => {
+    if (
       failedImageUrlRef.current &&
       (failedImageUrlRef.current !== imageUrl || isSpotifyReady)
     ) {
@@ -449,6 +498,10 @@ export default function SpotifyImage({
 
   const handleImageError = useCallback(() => {
     if (!isMountedRef.current) return;
+    if (previewSrc) {
+      setPreview(null);
+      return;
+    }
     if (imageUrl) {
       failedImageUrlRef.current = imageUrl;
       loadedUrlRef.current = imageUrl;
@@ -461,20 +514,20 @@ export default function SpotifyImage({
         onError(new Error("Image failed to load"));
       }
     }
-  }, [currentSrc, fallbackSrc, onError, imageUrl]);
+  }, [currentSrc, fallbackSrc, onError, imageUrl, previewSrc]);
 
   const handleImageLoad = useCallback(() => {
     if (!isMountedRef.current) return;
-    if (onLoad && !hasError) {
+    if (onLoad && !hasError && !previewSrc) {
       onLoad();
     }
-  }, [onLoad, hasError]);
+  }, [onLoad, hasError, previewSrc]);
 
   return (
     <img
-      src={currentSrc}
+      src={previewSrc ?? currentSrc}
       alt={alt}
-      className={`${className} ${isLoading ? "opacity-75" : ""}`}
+      className={`${className} ${isLoading && !previewSrc ? "opacity-75" : ""}`}
       style={style}
       onLoad={handleImageLoad}
       onError={handleImageError}

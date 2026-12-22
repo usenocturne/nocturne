@@ -46,3 +46,11 @@ export const imageDataStringToSource = (imageData: string): string => {
  */
 export const toDisplaySizedImageUrl = (url: string): string =>
   url.replace("/image/ab67616d0000b273", "/image/ab67616d00001e02");
+
+/** The 64 px version of an album cover, about 3 KB, or null for other artwork. */
+export const toPreviewImageUrl = (
+  url: string | null | undefined,
+): string | null =>
+  url && /\/image\/ab67616d0000(b273|1e02)/.test(url)
+    ? url.replace(/\/image\/ab67616d0000(b273|1e02)/, "/image/ab67616d00004851")
+    : null;

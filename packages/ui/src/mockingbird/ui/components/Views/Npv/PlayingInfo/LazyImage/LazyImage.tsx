@@ -2,10 +2,11 @@ import type { MouseEventHandler, ReactNode } from "react";
 import classNames from "classnames";
 import Placeholder from "./Placeholder/Placeholder";
 import { observer } from "mobx-react-lite";
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect } from "react";
 import styles from "./LazyImage.module.scss";
 import {
   resolveImageUrl,
+  resolvePreviewImageUrl,
   getCachedImageUrl,
 } from "../../../../../utils/imageProxy";
 
@@ -44,14 +45,13 @@ const LazyImage = ({
   longPressing,
   innerBorder,
   isActive: outerBorder,
+  showPreview = false,
 }: LazyImageProps) => {
   const [resolvedSrc, setResolvedSrc] = useState(() =>
     getCachedImageUrl(imageId),
   );
-  const cancelledRef = useRef(false);
 
   useEffect(() => {
-    cancelledRef.current = false;
     if (!imageId || !shouldLoad) {
       setResolvedSrc(null);
       return;
@@ -63,17 +63,28 @@ const LazyImage = ({
       return;
     }
 
+    let cancelled = false;
+    let hasFullImage = false;
+
     setResolvedSrc(null);
+    if (showPreview) {
+      resolvePreviewImageUrl(imageId).then((src) => {
+        if (src && !cancelled && !hasFullImage) {
+          setResolvedSrc(src);
+        }
+      });
+    }
     resolveImageUrl(imageId).then((src) => {
-      if (!cancelledRef.current) {
-        setResolvedSrc(src);
+      hasFullImage = Boolean(src);
+      if (!cancelled) {
+        setResolvedSrc((current) => src ?? current);
       }
     });
 
     return () => {
-      cancelledRef.current = true;
+      cancelled = true;
     };
-  }, [imageId, shouldLoad]);
+  }, [imageId, shouldLoad, showPreview]);
 
   const getClassName = () => {
     if (uri.includes("track")) {
@@ -186,4 +197,5 @@ export interface LazyImageProps {
   longPressing?: boolean;
   innerBorder?: boolean;
   isActive?: boolean;
+  showPreview?: boolean;
 }

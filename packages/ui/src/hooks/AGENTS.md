@@ -103,7 +103,7 @@ Normalize Spotify context identities with `src/utils/spotifyContext.ts` before b
 
 OTA discovery and installation belong to `contexts/OTAContext.tsx`. The unused legacy `device.ota.*` hook has been removed; keep one update lifecycle.
 
-The artwork queue keeps at most 64 cached images and approximately 32 MiB of raw image data, evicting least-recently-used entries and expired entries during insertion. Cancellation before the launch delay must skip the network call. Readiness changes clear prior failure markers and notify visible consumers; never enqueue a failed image without its fetch function or any listeners.
+The artwork queue keeps at most 64 cached images and approximately 32 MiB of raw image data, evicting least-recently-used entries and expired entries during insertion. Cancellation before the launch delay must skip the network call. `loadPreview` bypasses the queue and its launch delay so the small cover is requested ahead of the full one. Readiness changes clear prior failure markers and notify visible consumers; never enqueue a failed image without its fetch function or any listeners.
 
 ## Typed response boundaries
 

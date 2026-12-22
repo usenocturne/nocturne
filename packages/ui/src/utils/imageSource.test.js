@@ -3,6 +3,7 @@ import {
   imageDataStringToSource,
   normalizeInlineImageSource,
   toDisplaySizedImageUrl,
+  toPreviewImageUrl,
 } from "./imageSource";
 
 describe("image source normalization", () => {
@@ -55,6 +56,31 @@ describe("display-sized Spotify covers", () => {
       "https://mosaic.scdn.co/640/ab67616d0000b273db3c4c37735a6bd7fcadbc33",
     ]) {
       expect(toDisplaySizedImageUrl(url)).toBe(url);
+    }
+  });
+});
+
+describe("Spotify cover previews", () => {
+  it("maps every album cover size to the 64 px one", () => {
+    for (const size of ["ab67616d0000b273", "ab67616d00001e02"]) {
+      expect(
+        toPreviewImageUrl(
+          `https://i.scdn.co/image/${size}db3c4c37735a6bd7fcadbc33`,
+        ),
+      ).toBe(
+        "https://i.scdn.co/image/ab67616d00004851db3c4c37735a6bd7fcadbc33",
+      );
+    }
+  });
+
+  it("has no preview for other artwork", () => {
+    for (const url of [
+      null,
+      "https://i.scdn.co/image/ab67616d00004851db3c4c37735a6bd7fcadbc33",
+      "https://i.scdn.co/image/ab6765630000ba8a81f07e1ead0317ee3c285bfa",
+      "data:image/jpeg;base64,/9j/",
+    ]) {
+      expect(toPreviewImageUrl(url)).toBeNull();
     }
   });
 });

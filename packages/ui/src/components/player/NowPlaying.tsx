@@ -1271,6 +1271,7 @@ function NowPlaying({
                   albumImages?.[0]?.url?.startsWith("blob:")
                 }
                 skipFetchWhenNowPlaying={true}
+                showPreview={true}
                 isReceivingNowPlayingUpdates={isReceivingNowPlayingUpdates}
                 disableSpotifyFetch={isPhoneMedia || isSpotifyPending}
                 className="w-[280px] h-[280px] object-cover rounded-[12px] drop-shadow-[0_8px_5px_rgba(0,0,0,0.25)]"

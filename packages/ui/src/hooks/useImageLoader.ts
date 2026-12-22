@@ -734,6 +734,20 @@ export function useImageLoader(options: { subscribe?: boolean } = {}) {
     [fetchImage, isSpotifyReady],
   );
 
+  /** Skips the queue and its delay so the preview is requested before the cover. */
+  const loadPreview = useCallback(
+    async (url: string, signal: AbortSignal): Promise<string | null> => {
+      const result = await fetchImage(url, signal);
+      return typeof result?.data === "string" ? result.data : null;
+    },
+    [fetchImage],
+  );
+
+  const isImageCached = useCallback(
+    (url: string) => Boolean(globalImageQueue.getCachedEntry(url)),
+    [],
+  );
+
   const cancelRequest = useCallback((url: string) => {
     globalImageQueue.cancelRequest(url);
   }, []);
@@ -784,6 +798,8 @@ export function useImageLoader(options: { subscribe?: boolean } = {}) {
 
   return {
     loadImage,
+    loadPreview,
+    isImageCached,
     isImageLoading,
     hasImageFailed,
     getImageSize,
