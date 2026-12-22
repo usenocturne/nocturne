@@ -17,8 +17,8 @@ use iap2_rs::{
         telephony::{AcceptCall, EndCall},
         CsmFrame,
     },
-    EaPriority, EaStreamSender, HidCommand, Iap2Command, Iap2Session, Link, LinkConfig, Lsp,
-    SessionEvent,
+    EaPriority, EaStreamSender, FileTransferCommand, HidCommand, Iap2Command, Iap2Session, Link,
+    LinkConfig, Lsp, SessionEvent,
 };
 use libnocturne::generated::bt_only::{AudioRecordingStartedEvent, AudioRecordingStoppedEvent};
 use libnocturne::generated::device::{DeviceLaunchAppRequest, DeviceLaunchAppResponse};
@@ -61,6 +61,8 @@ const APP_LAUNCH_FRESH_PAIR_DELAY: Duration = Duration::from_millis(250);
 const APP_LAUNCH_RETRY_INTERVAL: Duration = Duration::from_secs(15);
 const APP_LAUNCH_MAX_ATTEMPTS: u32 = 5;
 const SPOTIFY_BUNDLE_ID: &str = "com.spotify.client";
+/// Longest a single cover fetch may hold back the phone's own artwork.
+const ARTWORK_HOLD_LIMIT: Duration = Duration::from_secs(10);
 const SPOTIFY_RESUME_WINDOW: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -538,6 +540,7 @@ async fn run_iap2_connection(
     let (session_hid_tx, session_hid_rx) = mpsc::channel(16);
     let (_now_playing_tx, now_playing_rx) = mpsc::channel(16);
     let (telephony_tx, telephony_rx) = mpsc::channel(16);
+    let (file_transfer_tx, file_transfer_rx) = mpsc::channel(4);
 
     let link_config = LinkConfig::new(Lsp::accessory_default());
     // Follow-up: when `debug-iap2-frame-tap` is enabled, construct an iap2_rs::FrameTap,
@@ -557,7 +560,8 @@ async fn run_iap2_connection(
         session_hid_rx,
         now_playing_rx,
         telephony_rx,
-    );
+    )
+    .with_file_transfer_commands(file_transfer_rx);
     let session_handle = AbortOnDropHandle::new(tokio::spawn(session.run()));
 
     let _ = ready_tx.send(Ok(()));
@@ -606,6 +610,7 @@ async fn run_iap2_connection(
     let mut last_heartbeat = Instant::now();
     let mut last_daemon_ready = Instant::now();
     let mut audio_events_closed = false;
+    let mut artwork_held = false;
 
     let mut ea_session_waiting_since = Instant::now();
     let mut app_launch_attempts: u32 = 0;
@@ -619,6 +624,25 @@ async fn run_iap2_connection(
 
     let connection_loop = async {
         loop {
+            // The UI shows the companion's cover for Spotify tracks, so give it the
+            // link before the phone's own artwork, which is several times larger.
+            let hold_artwork = now_playing_state.app_bundle.as_deref() == Some(SPOTIFY_BUNDLE_ID)
+                && app_manager
+                    .get_handler_mut(NOCTURNE_EA_PROTOCOL)
+                    .and_then(|handler| handler.as_msgpack_mut())
+                    .is_some_and(|handler| handler.is_awaiting_image(ARTWORK_HOLD_LIMIT));
+            if hold_artwork != artwork_held {
+                let command = if hold_artwork {
+                    FileTransferCommand::PauseArtwork
+                } else {
+                    FileTransferCommand::ResumeArtwork
+                };
+                match file_transfer_tx.try_send(command) {
+                    Ok(()) => artwork_held = hold_artwork,
+                    Err(err) => debug!(%err, "Could not queue artwork transfer command"),
+                }
+            }
+
             let ea_inbound = async {
                 match &mut ea_inbound_rx {
                     Some(rx) => rx.recv().await,

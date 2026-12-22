@@ -32,8 +32,8 @@ pub use iap2_mfi::{
 };
 pub use link::{Iap2Command, Iap2Event, Link, LinkConfig};
 pub use session::{
-    EaPriority, EaSendError, EaStreamSender, HidCommand, Iap2Session, MfiAccess, MfiHandle,
-    NowPlayingCommand, SessionEvent, WorkerMfiAccess,
+    EaPriority, EaSendError, EaStreamSender, FileTransferCommand, HidCommand, Iap2Session,
+    MfiAccess, MfiHandle, NowPlayingCommand, SessionEvent, WorkerMfiAccess,
 };
 
 /// SDP service-class UUID the accessory advertises for its iAP2-over-RFCOMM

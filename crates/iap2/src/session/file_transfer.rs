@@ -17,6 +17,10 @@
 //!   Pause(0x03)   ──> log only, partial buffer retained
 //! ```
 //!
+//! `PauseArtwork` holds artwork back so other traffic gets the link: transfers
+//! in progress are sent Pause and new ones wait for their SetupAck, which also
+//! resumes a paused transfer.
+//!
 //! Reassembly accepts every Setup-declared file type and emits the
 //! result as a generic event the daemon's observer routes by transfer
 //! id (artwork vs queue-snapshot vs anything else iOS may push).
@@ -57,6 +61,12 @@ const MAX_PREALLOCATED_BYTES: usize = 4 * 1024 * 1024;
 /// File type for `MediaItemArtwork` transfers. Other types emit a generic event upstream.
 const FILE_TYPE_ARTWORK: u16 = 2;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileTransferCommand {
+    PauseArtwork,
+    ResumeArtwork,
+}
+
 #[derive(Debug)]
 struct InFlight {
     buffer: BytesMut,
@@ -68,6 +78,8 @@ struct InFlight {
 pub(crate) struct FileTransferFlow {
     link_command_tx: mpsc::Sender<Iap2Command>,
     in_flight: HashMap<u8, InFlight>,
+    command_rx: Option<mpsc::Receiver<FileTransferCommand>>,
+    artwork_paused: bool,
 }
 
 impl FileTransferFlow {
@@ -75,7 +87,37 @@ impl FileTransferFlow {
         Self {
             link_command_tx,
             in_flight: HashMap::new(),
+            command_rx: None,
+            artwork_paused: false,
         }
+    }
+
+    pub(crate) fn set_command_rx(&mut self, command_rx: mpsc::Receiver<FileTransferCommand>) {
+        self.command_rx = Some(command_rx);
+    }
+
+    pub(crate) async fn recv(&mut self) -> Option<FileTransferCommand> {
+        self.command_rx.as_mut()?.recv().await
+    }
+
+    pub(crate) async fn handle_command(&mut self, command: FileTransferCommand) -> Result<()> {
+        self.artwork_paused = command == FileTransferCommand::PauseArtwork;
+        let op = if self.artwork_paused {
+            OP_PAUSE
+        } else {
+            OP_SETUP_ACK
+        };
+        let transfers: Vec<u8> = self
+            .in_flight
+            .iter()
+            .filter(|(_, state)| state.file_type == FILE_TYPE_ARTWORK)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in transfers {
+            tracing::debug!(transfer_id = id, ?command, "file-transfer: artwork command");
+            self.send_op(id, op).await?;
+        }
+        Ok(())
     }
 
     /// Decode a session-2 link payload and dispatch to the right
@@ -169,6 +211,9 @@ impl FileTransferFlow {
                 file_type,
             },
         );
+        if self.artwork_paused && file_type == FILE_TYPE_ARTWORK && declared_size > 0 {
+            return Ok(());
+        }
         self.send_op(id, OP_SETUP_ACK).await
     }
 
@@ -532,6 +577,65 @@ mod tests {
             }
             _ => panic!("unexpected event"),
         }
+    }
+
+    #[tokio::test]
+    async fn paused_artwork_resumes_without_losing_data() {
+        let (mut flow, mut outbox, mut events, evt_tx) = flow_with_outbox();
+        let mut sent = move || match outbox.try_recv() {
+            Ok(Iap2Command::Send { payload, .. }) => Some(payload.to_vec()),
+            _ => None,
+        };
+        flow.dispatch_link_data(setup_payload(3, 4, 2), &evt_tx)
+            .await
+            .unwrap();
+        assert_eq!(sent(), Some(vec![3, OP_SETUP_ACK]));
+        flow.dispatch_link_data(data_with(3, OP_FIRST_DATA, b"ab"), &evt_tx)
+            .await
+            .unwrap();
+
+        flow.handle_command(FileTransferCommand::PauseArtwork)
+            .await
+            .unwrap();
+        assert_eq!(sent(), Some(vec![3, OP_PAUSE]));
+
+        flow.handle_command(FileTransferCommand::ResumeArtwork)
+            .await
+            .unwrap();
+        assert_eq!(sent(), Some(vec![3, OP_SETUP_ACK]));
+        flow.dispatch_link_data(data_with(3, OP_LAST_DATA, b"cd"), &evt_tx)
+            .await
+            .unwrap();
+        assert!(matches!(
+            events.recv().await.unwrap(),
+            SessionEvent::ArtworkBytes { bytes, .. } if &bytes[..] == b"abcd"
+        ));
+    }
+
+    #[tokio::test]
+    async fn artwork_offered_while_paused_starts_on_resume() {
+        let (mut flow, mut outbox, _events, evt_tx) = flow_with_outbox();
+        let mut sent = move || match outbox.try_recv() {
+            Ok(Iap2Command::Send { payload, .. }) => Some(payload.to_vec()),
+            _ => None,
+        };
+        flow.handle_command(FileTransferCommand::PauseArtwork)
+            .await
+            .unwrap();
+        flow.dispatch_link_data(setup_payload(4, 4, 2), &evt_tx)
+            .await
+            .unwrap();
+        assert_eq!(sent(), None);
+        flow.dispatch_link_data(setup_payload(5, 4, 5), &evt_tx)
+            .await
+            .unwrap();
+        assert_eq!(sent(), Some(vec![5, OP_SETUP_ACK]));
+
+        flow.handle_command(FileTransferCommand::ResumeArtwork)
+            .await
+            .unwrap();
+        assert_eq!(sent(), Some(vec![4, OP_SETUP_ACK]));
+        assert_eq!(sent(), None);
     }
 
     #[tokio::test]

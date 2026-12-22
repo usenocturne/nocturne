@@ -40,6 +40,7 @@ pub use ea_transport::{EaPriority, EaSendError, EaStreamSender};
 use external_accessory::EaFlow;
 #[cfg(feature = "emulator")]
 pub(crate) use file_transfer::DeviceFileTransfer;
+pub use file_transfer::FileTransferCommand;
 use file_transfer::FileTransferFlow;
 pub use hid::HidCommand;
 use hid::HidFlow;
@@ -198,6 +199,14 @@ impl<M: MfiAccess> Iap2Session<M> {
         }
     }
 
+    pub fn with_file_transfer_commands(
+        mut self,
+        command_rx: mpsc::Receiver<FileTransferCommand>,
+    ) -> Self {
+        self.file_transfer.set_command_rx(command_rx);
+        self
+    }
+
     pub async fn run(mut self) -> Result<()> {
         match self.run_inner().await {
             Ok(()) => Ok(()),
@@ -295,6 +304,11 @@ impl<M: MfiAccess> Iap2Session<M> {
               Some(np_cmd) = self.now_playing.recv() => {
                 if let Err(err) = self.now_playing.handle_command(np_cmd, &self.link_command_tx).await {
                   tracing::warn!(?err, "iap2 session: now-playing command dispatch failed");
+                }
+              }
+              Some(ft_cmd) = self.file_transfer.recv() => {
+                if let Err(err) = self.file_transfer.handle_command(ft_cmd).await {
+                  tracing::warn!(?err, "iap2 session: file transfer command dispatch failed");
                 }
               }
               Some(tel_cmd) = self.telephony.recv() => {

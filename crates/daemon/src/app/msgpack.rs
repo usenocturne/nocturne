@@ -1123,7 +1123,7 @@ pub struct MsgPackProtocolHandler {
     websocket_server: Option<Arc<WebSocketServer>>,
     websocket_message_ids: HashSet<String>,
     image_cache: Option<Arc<Mutex<ImageCache>>>,
-    pending_image_requests: HashMap<String, String>,
+    pending_image_requests: HashMap<String, (String, Instant)>,
     pending_methods: HashMap<String, PendingMethod>,
     pending_calls: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<serde_json::Value>>>>,
     session_route: SharedAppSessionRoute,
@@ -1550,7 +1550,15 @@ impl MsgPackProtocolHandler {
             "Marking message ID as image request: {} for URL: {}",
             message_id, url
         );
-        self.pending_image_requests.insert(message_id, url);
+        self.pending_image_requests
+            .insert(message_id, (url, Instant::now()));
+    }
+
+    /// Whether an image requested less than `max_age` ago is still on its way.
+    pub fn is_awaiting_image(&self, max_age: Duration) -> bool {
+        self.pending_image_requests
+            .values()
+            .any(|(_, requested_at)| requested_at.elapsed() < max_age)
     }
 
     /// Create binary chunk envelopes for transmission (iOS-compatible format)
@@ -2111,7 +2119,7 @@ impl MsgPackProtocolHandler {
                     }
                 }
 
-                if let Some(url) = self.pending_image_requests.remove(&id) {
+                if let Some((url, _)) = self.pending_image_requests.remove(&id) {
                     info!(
                         "IMAGE_RESPONSE: Processing image fetch result for request {} URL: {}",
                         id, url
