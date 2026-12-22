@@ -34,6 +34,12 @@ type MediaGenerationCorrelator = {
   acceptsFailure: () => boolean;
   current: () => MediaGeneration;
 };
+type WithheldPhoneArtwork<T> = {
+  withhold: (data: unknown, title: string | null) => void;
+  capture: (data: unknown, event: T) => void;
+  release: (data: unknown, title: string | null) => T | null;
+  clear: () => void;
+};
 type PhoneMediaAttributes = Record<string, unknown>;
 type PhoneMediaTiming = {
   durationMs: number;
@@ -54,7 +60,8 @@ export type PhoneSpotifySnapshot = {
   reportedProgressMs: number | null;
   playbackRate: number;
   timestamp: number;
-  titleChangedAt: number;
+  receivedAt: number;
+  hasPlayed: boolean;
 };
 export type SpotifyStateAdmission = "accept" | "defer" | "reject";
 export type CompanionClockSample = {
@@ -94,6 +101,7 @@ let spotifyStateRevision = 0;
 let spotifyAheadOfPhoneSince: number | null = null;
 let companionClockSamples: CompanionClockSample[] = [];
 const DEALER_FRESH_THRESHOLD_MS = 8000;
+const PHONE_PLAYBACK_DEVICE = { id: null, type: "SMARTPHONE" };
 const PHONE_SPOTIFY_CONFIRMATION_WINDOW_MS = 15000;
 const PHONE_SPOTIFY_CATCH_UP_WINDOW_MS = 5000;
 const COMPANION_CLOCK_SAMPLE_WINDOW_MS = 15000;
@@ -373,6 +381,46 @@ export const acceptsPhoneMediaArtworkEvent = (
 ): boolean =>
   isFailure ? correlator.acceptsFailure() : correlator.acceptsArtwork(data);
 
+/**
+ * Companions send each track's artwork once. When a track's metadata is
+ * rejected, its artwork is kept here so it can still be applied if the same
+ * track is accepted later.
+ */
+export const createWithheldPhoneArtwork = <T>(): WithheldPhoneArtwork<T> => {
+  let withheld: {
+    generation: MediaGeneration;
+    title: string;
+    event: T | null;
+  } | null = null;
+  const matches = (data: unknown, title: string | null) =>
+    withheld !== null &&
+    withheld.title === title &&
+    withheld.generation === normalizeMediaGeneration(data);
+  return {
+    withhold(data, title) {
+      const generation = normalizeMediaGeneration(data);
+      const isSparseUpdate = !title && withheld?.generation === generation;
+      if (isSparseUpdate || matches(data, title)) return;
+      withheld = title ? { generation, title, event: null } : null;
+    },
+    capture(data, event) {
+      if (withheld?.generation === normalizeMediaGeneration(data)) {
+        withheld.event = event;
+      }
+    },
+    release(data, title) {
+      const event = matches(data, title) ? (withheld?.event ?? null) : null;
+      withheld = null;
+      return event;
+    },
+    clear() {
+      withheld = null;
+    },
+  };
+};
+
+const withheldPhoneArtwork = createWithheldPhoneArtwork<WsMessage>();
+
 export const isCurrentMediaArtwork = (data: unknown): boolean =>
   mediaGenerationCorrelator.acceptsArtwork(data);
 
@@ -409,6 +457,13 @@ export const isResolvedSpotifyItem = (
     !item.is_phone_media,
   );
 
+export const isPendingSpotifyItem = (
+  item: SpotifyTrack | null | undefined,
+): boolean =>
+  Boolean(
+    item?.is_spotify_pending || item?.uri?.startsWith("spotify:pending:"),
+  );
+
 export const shouldIgnoreInactiveForeignMedia = (
   currentPlayback: SpotifyPlayback | null | undefined,
   playbackAppName: unknown,
@@ -427,13 +482,33 @@ export const shouldIgnoreInactiveForeignMedia = (
   return playbackStatus !== "playing" && playbackStatus !== "loading";
 };
 
+const isPausedRemoteDevice = (
+  playback: SpotifyPlayback | null | undefined,
+): playback is SpotifyPlayback =>
+  playback?.is_playing !== true &&
+  isKnownNonSmartphoneDevice(playback?.device?.type);
+
+// A recent pause may still be echoed as playing by the phone's Spotify mirror.
+export const shouldPhoneReplacePausedDevice = (
+  currentPlayback: SpotifyPlayback | null | undefined,
+  playbackStatus: unknown,
+  nowMs: number,
+): boolean =>
+  playbackStatus === "playing" &&
+  isPausedRemoteDevice(currentPlayback) &&
+  nowMs - (finiteNumber(currentPlayback.timestamp) ?? 0) >=
+    DEALER_FRESH_THRESHOLD_MS;
+
 export const shouldIgnoreSpotifyPhoneMediaUpdate = (
   currentPlayback: SpotifyPlayback | null | undefined,
   playbackAppName: unknown,
+  playbackStatus?: unknown,
+  nowMs = Date.now(),
 ): boolean => {
   if (
     !isSpotifyPlaybackApp(playbackAppName) ||
-    !isResolvedSpotifyItem(currentPlayback?.item)
+    !isResolvedSpotifyItem(currentPlayback?.item) ||
+    shouldPhoneReplacePausedDevice(currentPlayback, playbackStatus, nowMs)
   ) {
     return false;
   }
@@ -637,7 +712,8 @@ export const createPhoneSpotifySnapshot = (
       : (timing.progressMs ?? sameTrack?.reportedProgressMs ?? null),
     playbackRate: timing.playbackRate,
     timestamp: projectedPosition !== null ? nowMs : timing.timestamp,
-    titleChangedAt: sameTrack ? sameTrack.titleChangedAt : nowMs,
+    receivedAt: nowMs,
+    hasPlayed: isPlaying || previous?.hasPlayed === true,
   };
 };
 
@@ -655,6 +731,37 @@ export const rememberPhoneSpotifyTitle = (
   return retained.slice(-PHONE_SPOTIFY_TITLE_HISTORY_LIMIT);
 };
 
+const wasRecentlyReported = (
+  snapshot: PhoneSpotifySnapshot,
+  nowMs: number,
+): boolean =>
+  nowMs - snapshot.receivedAt < PHONE_SPOTIFY_CONFIRMATION_WINDOW_MS;
+
+// Phones go silent while paused, and native iAP2 also while playing.
+const phoneHoldsTrack = (
+  snapshot: PhoneSpotifySnapshot,
+  nowMs: number,
+): boolean => {
+  if (!snapshot.isPlaying) return true;
+  const position = projectPhoneSpotifyPosition(snapshot, nowMs);
+  return position !== null && position < snapshot.durationMs;
+};
+
+export const assignPausedDeviceStateToPhone = (
+  incoming: SpotifyPlayback,
+  snapshot: PhoneSpotifySnapshot | null,
+  nowMs: number,
+): SpotifyPlayback => {
+  if (!snapshot || !isPausedRemoteDevice(incoming)) return incoming;
+  const phoneOwnsPlayback = snapshot.isPlaying
+    ? wasRecentlyReported(snapshot, nowMs) || phoneHoldsTrack(snapshot, nowMs)
+    : snapshot.hasPlayed &&
+      (finiteNumber(incoming.timestamp) ?? 0) <= snapshot.receivedAt;
+  return phoneOwnsPlayback
+    ? { ...incoming, device: PHONE_PLAYBACK_DEVICE }
+    : incoming;
+};
+
 export const classifySpotifyStateAgainstPhone = (
   incoming: SpotifyPlayback,
   snapshot: PhoneSpotifySnapshot | null,
@@ -664,16 +771,24 @@ export const classifySpotifyStateAgainstPhone = (
   const incomingTitle = normalizeTrackTitle(incoming.item?.name);
   if (
     !snapshot ||
-    !incomingTitle ||
     incomingTitle === snapshot.title ||
     isKnownNonSmartphoneDevice(incoming.device?.type)
   ) {
     return "accept";
   }
-  if (history.includes(incomingTitle)) return "reject";
-  return nowMs - snapshot.titleChangedAt < PHONE_SPOTIFY_CONFIRMATION_WINDOW_MS
-    ? "defer"
-    : "accept";
+  if (incomingTitle && history.includes(incomingTitle)) return "reject";
+
+  const newerPlayback =
+    incomingTitle !== null &&
+    incoming.is_playing === true &&
+    (finiteNumber(incoming.timestamp) ?? 0) > snapshot.receivedAt;
+  if (
+    wasRecentlyReported(snapshot, nowMs) ||
+    (phoneHoldsTrack(snapshot, nowMs) && !newerPlayback)
+  ) {
+    return incomingTitle ? "defer" : "reject";
+  }
+  return "accept";
 };
 
 export const recordCompanionClockSample = (
@@ -1210,12 +1325,31 @@ const clearPhoneSpotifyAuthority = () => {
   phoneSpotifySnapshot = null;
   deferredSpotifyState = null;
   spotifyAheadOfPhoneSince = null;
+  latestSpotifyPhoneMediaUpdate = null;
+  pendingSpotifyMediaUpdate = null;
+  if (spotifyFallbackTimeout) {
+    clearTimeout(spotifyFallbackTimeout);
+    spotifyFallbackTimeout = null;
+  }
 };
 
 const admitSpotifyState = (
-  playback: SpotifyPlayback,
+  incoming: SpotifyPlayback,
 ): SpotifyPlayback | null => {
   const nowMs = Date.now();
+  const playback = assignPausedDeviceStateToPhone(
+    incoming,
+    phoneSpotifySnapshot,
+    nowMs,
+  );
+  if (playback !== incoming) {
+    cachedActiveDeviceType = PHONE_PLAYBACK_DEVICE.type;
+  } else if (
+    playback.is_playing === true &&
+    isKnownNonSmartphoneDevice(playback.device?.type)
+  ) {
+    clearPhoneSpotifyAuthority();
+  }
   const admission = classifySpotifyStateAgainstPhone(
     playback,
     phoneSpotifySnapshot,
@@ -1223,7 +1357,9 @@ const admitSpotifyState = (
     nowMs,
   );
   if (admission !== "accept") {
-    deferredSpotifyState = { playback, receivedAt: nowMs };
+    if (normalizeTrackTitle(playback.item?.name)) {
+      deferredSpotifyState = { playback, receivedAt: nowMs };
+    }
     return null;
   }
 
@@ -1299,6 +1435,7 @@ export function useSpotifyPlayerState() {
   const {
     appReady,
     appReadyGeneration,
+    deviceConnected,
     wsConnected,
     isSpotifyReady,
     getPlayerState,
@@ -1764,6 +1901,13 @@ export function useSpotifyPlayerState() {
   }, []);
 
   useEffect(() => {
+    if (!deviceConnected || !wsConnected) {
+      clearPhoneSpotifyAuthority();
+      phoneSpotifyTitleHistory = [];
+    }
+  }, [deviceConnected, wsConnected]);
+
+  useEffect(() => {
     const generation = startupWarmupGenerationRef.current + 1;
     startupWarmupGenerationRef.current = generation;
 
@@ -1879,7 +2023,11 @@ export function useSpotifyPlayerState() {
         if (payloads.length > 0 && payloads[0]?.cluster) {
           const cluster = payloads[0].cluster;
           const activeDeviceId = cluster.active_device_id;
-          if (activeDeviceId && cluster.devices?.[activeDeviceId]) {
+          if (
+            activeDeviceId &&
+            cluster.devices?.[activeDeviceId] &&
+            (cluster.player_state || !phoneSpotifySnapshot)
+          ) {
             cachedActiveDeviceType = normalizeSpotifyDeviceType(
               cluster.devices[activeDeviceId].device_type,
             );
@@ -2109,7 +2257,7 @@ export function useSpotifyPlayerState() {
             body.PlaybackAttributes,
         );
 
-        if (!media || !playback) return;
+        if (!playback) return;
 
         const isSpotifyPlayback = isSpotifyPlaybackApp(
           playback.PlaybackAppName,
@@ -2128,26 +2276,26 @@ export function useSpotifyPlayerState() {
           clearPendingSpotifyArtworkContext();
           mediaGenerationCorrelator.recordMetadata(data.data);
           mediaGenerationCorrelator.rejectCurrentArtwork();
-          latestSpotifyPhoneMediaUpdate = null;
-          pendingSpotifyMediaUpdate = null;
-          if (spotifyFallbackTimeout) {
-            clearTimeout(spotifyFallbackTimeout);
-            spotifyFallbackTimeout = null;
-          }
         };
+        const mediaTitleKey = isSpotifyPlayback
+          ? normalizeTrackTitle(media?.MediaItemTitle)
+          : null;
 
         if (
           shouldIgnoreSpotifyPhoneMediaUpdate(
             currentPlaybackRef.current,
             playback.PlaybackAppName,
+            playback.PlaybackStatus,
           )
         ) {
           rejectPhoneMediaContext();
+          withheldPhoneArtwork.withhold(data.data, mediaTitleKey);
           return;
         }
 
         if (isEmpty) {
           rejectPhoneMediaContext();
+          withheldPhoneArtwork.clear();
           if (
             shouldClearDisplayedMediaForEmptyUpdate(
               currentPlaybackRef.current?.item,
@@ -2161,6 +2309,8 @@ export function useSpotifyPlayerState() {
           return;
         }
 
+        if (!media) return;
+
         if (
           shouldIgnoreInactiveForeignMedia(
             currentPlaybackRef.current,
@@ -2169,6 +2319,7 @@ export function useSpotifyPlayerState() {
           )
         ) {
           mediaGenerationCorrelator.rejectCurrentArtwork();
+          withheldPhoneArtwork.clear();
           return;
         }
 
@@ -2179,6 +2330,7 @@ export function useSpotifyPlayerState() {
           media.MediaItemArtist?.startsWith("Listening on ")
         ) {
           rejectPhoneMediaContext();
+          withheldPhoneArtwork.clear();
           return;
         }
 
@@ -2232,20 +2384,31 @@ export function useSpotifyPlayerState() {
           const dealerIsFresh =
             lastDealerEventTimestamp > 0 &&
             receivedAt - lastDealerEventTimestamp < DEALER_FRESH_THRESHOLD_MS;
+          const replacesPausedDevice = shouldPhoneReplacePausedDevice(
+            currentPlaybackState,
+            playback.PlaybackStatus,
+            receivedAt,
+          );
           if (
             isTitleChange &&
             dealerIsFresh &&
-            activeDeviceType !== "SMARTPHONE"
+            activeDeviceType !== "SMARTPHONE" &&
+            !replacesPausedDevice
           ) {
-            clearPhoneSpotifyAuthority();
-            clearPendingSpotifyArtworkContext();
-            mediaGenerationCorrelator.rejectCurrentArtwork();
-            pendingSpotifyMediaUpdate = null;
-            if (spotifyFallbackTimeout) {
-              clearTimeout(spotifyFallbackTimeout);
-              spotifyFallbackTimeout = null;
-            }
+            rejectPhoneMediaContext();
+            withheldPhoneArtwork.withhold(data.data, mediaTitleKey);
             return;
+          }
+
+          if (replacesPausedDevice && currentPlaybackState) {
+            const phonePlayback = {
+              ...currentPlaybackState,
+              device: PHONE_PLAYBACK_DEVICE,
+            };
+            cachedActiveDeviceType = PHONE_PLAYBACK_DEVICE.type;
+            spotifyAheadOfPhoneSince = null;
+            currentPlaybackRef.current = phonePlayback;
+            setCurrentPlayback(phonePlayback);
           }
 
           const previousSnapshot = phoneSpotifySnapshot;
@@ -2343,16 +2506,12 @@ export function useSpotifyPlayerState() {
 
           pendingSpotifyMediaUpdate = spotifyPhoneMediaUpdate;
 
-          if (spotifyFallbackTimeout) {
-            clearTimeout(spotifyFallbackTimeout);
-            spotifyFallbackTimeout = null;
-          }
-
           const commitSpotifyPendingPlaceholder = () => {
             const pendingUpdate = pendingSpotifyMediaUpdate;
             if (
               !pendingUpdate ||
-              isResolvedSpotifyItem(currentPlaybackRef.current?.item)
+              (isResolvedSpotifyItem(currentPlaybackRef.current?.item) &&
+                !isPendingSpotifyItem(currentPlaybackRef.current?.item))
             ) {
               return;
             }
@@ -2372,7 +2531,7 @@ export function useSpotifyPlayerState() {
             return;
           }
 
-          spotifyFallbackTimeout = setTimeout(() => {
+          spotifyFallbackTimeout ??= setTimeout(() => {
             spotifyFallbackTimeout = null;
             commitSpotifyPendingPlaceholder();
           }, 10000);
@@ -2617,6 +2776,7 @@ export function useSpotifyPlayerState() {
             false,
           )
         ) {
+          withheldPhoneArtwork.capture(data.data, data);
           return;
         }
 
@@ -2855,8 +3015,26 @@ export function useSpotifyPlayerState() {
       }
     };
 
+    const handlePhoneMediaMessage = (data: WsMessage) => {
+      handlePhoneMediaEvent(data);
+      if (
+        !latestSpotifyPhoneMediaUpdate ||
+        data.type !== "event" ||
+        (data.topic !== "media.now_playing.update" &&
+          data.topic !== "media.nowPlaying.update") ||
+        !isCurrentMediaArtwork(data.data)
+      ) {
+        return;
+      }
+      const artworkEvent = withheldPhoneArtwork.release(
+        data.data,
+        normalizeTrackTitle(latestSpotifyPhoneMediaUpdate.media.MediaItemTitle),
+      );
+      if (artworkEvent) handlePhoneMediaEvent(artworkEvent);
+    };
+
     const cleanup = addGlobalWsListener(`phone-media-${Date.now()}`, {
-      onMessage: handlePhoneMediaEvent,
+      onMessage: handlePhoneMediaMessage,
     });
 
     return () => {

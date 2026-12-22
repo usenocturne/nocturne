@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import {
+  assignPausedDeviceStateToPhone,
   acceptsPhoneMediaArtworkEvent,
   applyPhoneTimingToSpotifyState,
   attachPushedArtwork,
@@ -14,6 +15,7 @@ import {
   shouldAwaitPhoneCatchUp,
   canUsePhonePushedArtwork,
   createMediaGenerationCorrelator,
+  createWithheldPhoneArtwork,
   fetchPlaybackStateAfterAppReady,
   hasCompleteSpotifyMediaMetadata,
   getPendingSpotifyArtworkKeys,
@@ -22,6 +24,7 @@ import {
   getDealerArtists,
   hasUsableDealerArtwork,
   isCanonicalSpotifyItem,
+  isPendingSpotifyItem,
   isPendingSpotifyTrackChange,
   isResolvedSpotifyItem,
   isSpotifyLocalItem,
@@ -41,6 +44,7 @@ import {
   shouldClearDisplayedMediaForEmptyUpdate,
   shouldIgnoreInactiveForeignMedia,
   shouldIgnoreSpotifyPhoneMediaUpdate,
+  shouldPhoneReplacePausedDevice,
   shouldPreserveDealerBlobArtwork,
   shouldPreservePushedArtwork,
 } from "./useSpotifyPlayerState";
@@ -108,6 +112,27 @@ describe("Spotify phone media source precedence", () => {
     ).toBe(false);
   });
 
+  it("lets a playing phone replace a device that was already paused", () => {
+    const pausedPc = { ...canonicalPcPlayback, is_playing: false };
+    const ignores = (playback, status, nowMs) =>
+      shouldIgnoreSpotifyPhoneMediaUpdate(playback, "Spotify", status, nowMs);
+
+    expect(ignores(pausedPc, "playing", 200_000)).toBe(false);
+    expect(ignores(pausedPc, "paused", 200_000)).toBe(true);
+    expect(ignores(pausedPc, "playing", 101_000)).toBe(true);
+    expect(ignores(canonicalPcPlayback, "playing", 200_000)).toBe(true);
+    for (const type of ["Speaker", "TV", "AVR", "CAST_VIDEO"]) {
+      const device = { id: type, type };
+      expect(ignores({ ...pausedPc, device }, "playing", 200_000)).toBe(false);
+      expect(
+        ignores({ ...canonicalPcPlayback, device }, "playing", 200_000),
+      ).toBe(true);
+    }
+    expect(shouldPhoneReplacePausedDevice(null, "playing", 200_000)).toBe(
+      false,
+    );
+  });
+
   it("does not treat sparse Spotify callbacks as playable metadata", () => {
     expect(isSpotifyPlaybackApp(" spotify ")).toBe(true);
     expect(
@@ -128,6 +153,9 @@ describe("Spotify phone media source precedence", () => {
         { PlaybackStatus: "Stopped" },
       ),
     ).toBe(true);
+    expect(isEmptyPhoneMediaUpdate(null, { PlaybackStatus: "stopped" })).toBe(
+      true,
+    );
   });
 
   it("keeps startup recovery alive for a sparse Dealer snapshot", () => {
@@ -595,6 +623,55 @@ describe("player state startup recovery", () => {
 
     expect(playback).toEqual({ item: { name: "Recovered" } });
     expect(attempts).toBe(2);
+  });
+});
+
+describe("artwork for phone metadata that is accepted late", () => {
+  const generation = (value) => ({ media_generation: value });
+
+  it("returns artwork once when the same track is accepted", () => {
+    const withheld = createWithheldPhoneArtwork();
+    withheld.withhold(generation(24), "download");
+    withheld.capture(generation(24), "cover");
+    withheld.withhold(generation(24), "download");
+    expect(withheld.release(generation(24), "download")).toBe("cover");
+    expect(withheld.release(generation(24), "download")).toBeNull();
+  });
+
+  it("never pairs artwork with another track or generation", () => {
+    const withheld = createWithheldPhoneArtwork();
+    withheld.withhold(generation(24), "download");
+    withheld.capture(generation(23), "previous cover");
+    expect(withheld.release(generation(24), "download")).toBeNull();
+
+    withheld.withhold(generation(24), "download");
+    withheld.capture(generation(24), "cover");
+    withheld.withhold(generation(25), "next");
+    expect(withheld.release(generation(25), "next")).toBeNull();
+  });
+
+  it("matches untagged artwork by title and keeps it through sparse updates", () => {
+    const withheld = createWithheldPhoneArtwork();
+    withheld.withhold({}, "download");
+    withheld.capture({}, "cover");
+    withheld.withhold({}, null);
+    expect(withheld.release({}, "download")).toBe("cover");
+
+    withheld.withhold({}, "download");
+    withheld.capture({}, "cover");
+    expect(withheld.release({}, "next")).toBeNull();
+
+    withheld.withhold({}, "download");
+    withheld.clear();
+    withheld.capture({}, "other app cover");
+    expect(withheld.release({}, "download")).toBeNull();
+  });
+
+  it("recognizes a transitional item as pending", () => {
+    expect(isPendingSpotifyItem({ uri: "spotify:pending:Next" })).toBe(true);
+    expect(isPendingSpotifyItem({ is_spotify_pending: true })).toBe(true);
+    expect(isPendingSpotifyItem({ uri: "spotify:track:next" })).toBe(false);
+    expect(isPendingSpotifyItem(null)).toBe(false);
   });
 });
 
@@ -1130,24 +1207,152 @@ describe("phone-authoritative Spotify playback", () => {
     ).toBe("reject");
   });
 
-  it("defers an unconfirmed track briefly, then trusts Spotify again", () => {
-    const snapshot = snapshotFor("current", 1_000);
+  it("keeps Android playback through repeated offline Spotify polls", () => {
+    let snapshot = snapshotFor("download");
+    const stale = { ...spotifyState("Last online track"), is_playing: true };
+    const reportInterval = 5_600;
+    for (const pollAt of [15_000, 30_000, 45_000, 60_000]) {
+      while (snapshot.receivedAt + reportInterval < pollAt) {
+        const receivedAt = snapshot.receivedAt + reportInterval;
+        snapshot = createPhoneSpotifySnapshot(
+          snapshot,
+          "download",
+          timing(snapshot.progressMs + reportInterval, 200_000, receivedAt),
+          true,
+          receivedAt,
+        );
+      }
+      for (const device of [stale.device, { type: "UNKNOWN" }, null]) {
+        expect(
+          classifySpotifyStateAgainstPhone(
+            { ...stale, device, timestamp: pollAt },
+            snapshot,
+            [],
+            pollAt,
+          ),
+        ).toBe("defer");
+      }
+    }
     expect(
       classifySpotifyStateAgainstPhone(
-        spotifyState("Next"),
+        spotifyState("Download"),
         snapshot,
         [],
-        5_000,
-      ),
-    ).toBe("defer");
-    expect(
-      classifySpotifyStateAgainstPhone(
-        spotifyState("Next"),
-        snapshot,
-        [],
-        20_000,
+        61_000,
       ),
     ).toBe("accept");
+  });
+
+  it("does not let an incomplete Connect push clear active phone playback", () => {
+    const snapshot = snapshotFor("download");
+    for (const item of [null, { uri: "spotify:track:old", name: "" }]) {
+      expect(
+        classifySpotifyStateAgainstPhone({ item }, snapshot, [], 30_000),
+      ).toBe("reject");
+    }
+  });
+
+  it("keeps a paused phone track until Spotify reports newer playback", () => {
+    const snapshot = createPhoneSpotifySnapshot(
+      snapshotFor("download"),
+      "download",
+      timing(45_000, 200_000, 12_000),
+      false,
+      20_000,
+    );
+    const admit = (overrides, nowMs) =>
+      classifySpotifyStateAgainstPhone(
+        { ...spotifyState("Next"), ...overrides },
+        snapshot,
+        [],
+        nowMs,
+      );
+    expect(admit({}, 600_000)).toBe("defer");
+    expect(admit({ is_playing: true, timestamp: 15_000 }, 600_000)).toBe(
+      "defer",
+    );
+    expect(admit({ item: null }, 600_000)).toBe("reject");
+    expect(admit({ is_playing: true, timestamp: 25_000 }, 30_000)).toBe(
+      "defer",
+    );
+    expect(admit({ is_playing: true, timestamp: 25_000 }, 36_000)).toBe(
+      "accept",
+    );
+  });
+
+  it.each(["COMPUTER", "SPEAKER", "TV", "AVR"])(
+    "keeps a paused %s from reclaiming playback the phone took over",
+    (type) => {
+      const pausedRemote = spotifyState("Remote", type);
+      const playing = snapshotFor("download");
+      const pausedAt = (previous) =>
+        createPhoneSpotifySnapshot(
+          previous,
+          "download",
+          timing(40_000, 200_000, 20_000),
+          false,
+          20_000,
+        );
+      const paused = pausedAt(playing);
+      const deviceType = (incoming, snapshot, nowMs) =>
+        assignPausedDeviceStateToPhone(incoming, snapshot, nowMs).device.type;
+
+      expect(deviceType(pausedRemote, playing, 90_000)).toBe("SMARTPHONE");
+      expect(deviceType(pausedRemote, paused, 600_000)).toBe("SMARTPHONE");
+      expect(
+        classifySpotifyStateAgainstPhone(
+          assignPausedDeviceStateToPhone(pausedRemote, paused, 600_000),
+          paused,
+          [],
+          600_000,
+        ),
+      ).toBe("defer");
+
+      const usedLater = { ...pausedRemote, timestamp: 30_000 };
+      expect(deviceType(usedLater, paused, 600_000)).toBe(type);
+      expect(deviceType(pausedRemote, playing, 172_000)).toBe(type);
+      expect(deviceType(pausedRemote, pausedAt(null), 21_000)).toBe(type);
+      expect(deviceType(pausedRemote, null, 21_000)).toBe(type);
+      const active = { ...pausedRemote, is_playing: true };
+      expect(deviceType(active, playing, 2_000)).toBe(type);
+    },
+  );
+
+  it("protects a sparse iOS timeline from old Connect state until track end", () => {
+    const snapshot = snapshotFor("download");
+    const stale = spotifyState("Last online track");
+    expect(classifySpotifyStateAgainstPhone(stale, snapshot, [], 90_000)).toBe(
+      "defer",
+    );
+    expect(
+      classifySpotifyStateAgainstPhone(
+        { ...stale, is_playing: true },
+        snapshot,
+        [],
+        90_000,
+      ),
+    ).toBe("defer");
+    expect(classifySpotifyStateAgainstPhone(stale, snapshot, [], 172_000)).toBe(
+      "accept",
+    );
+    expect(classifySpotifyStateAgainstPhone(stale, null, [], 90_000)).toBe(
+      "accept",
+    );
+  });
+
+  it("defers an unconfirmed track briefly, then trusts newer Spotify playback after silence", () => {
+    const snapshot = snapshotFor("current", 1_000);
+    const next = {
+      ...spotifyState("Next"),
+      is_playing: true,
+      timestamp: 4_000,
+    };
+    expect(classifySpotifyStateAgainstPhone(next, snapshot, [], 5_000)).toBe(
+      "defer",
+    );
+    expect(classifySpotifyStateAgainstPhone(next, snapshot, [], 20_000)).toBe(
+      "accept",
+    );
   });
 
   it("accepts matching titles and playback owned by another device", () => {
@@ -1165,6 +1370,14 @@ describe("phone-authoritative Spotify playback", () => {
         spotifyState("Old", "COMPUTER"),
         snapshot,
         ["old"],
+        2_000,
+      ),
+    ).toBe("accept");
+    expect(
+      classifySpotifyStateAgainstPhone(
+        { ...spotifyState("Transfer", "SPEAKER"), is_playing: true },
+        snapshot,
+        [],
         2_000,
       ),
     ).toBe("accept");
@@ -1284,7 +1497,7 @@ describe("phone-authoritative Spotify playback", () => {
       9_000,
     );
     expect(next.progressMs).toBe(30_000);
-    expect(next.titleChangedAt).toBe(9_000);
+    expect(next.receivedAt).toBe(9_000);
   });
 });
 
