@@ -108,7 +108,14 @@ export function useNavigation({
       const container = containerRef.current;
 
       if (vertical) {
-        const itemOffset = item.offsetTop;
+        let itemOffset = 0;
+        for (
+          let element: Element | null = item;
+          element instanceof HTMLElement && container.contains(element);
+          element = element.offsetParent
+        ) {
+          itemOffset += element.offsetTop;
+        }
         container.scrollTo({
           top: itemOffset - container.offsetHeight / 3,
           behavior: "smooth",
@@ -153,11 +160,7 @@ export function useNavigation({
 
     return Array.from(
       containerRef.current.querySelectorAll<HTMLElement>("[data-track-index]"),
-    ).sort((a, b) => {
-      const indexA = parseInt(a.getAttribute("data-track-index") ?? "0", 10);
-      const indexB = parseInt(b.getAttribute("data-track-index") ?? "0", 10);
-      return indexA - indexB;
-    });
+    );
   }, [containerRef]);
 
   const handleScroll = useCallback(() => {

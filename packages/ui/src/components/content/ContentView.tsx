@@ -12,7 +12,15 @@ import type {
 } from "../../types";
 import type { QueueSwipeAxis } from "./queueSwipe";
 import { getErrorMessage } from "../../utils/helpers";
-import { useState, useEffect, useRef, useCallback, useMemo } from "react";
+import {
+  memo,
+  useState,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useCallback,
+  useMemo,
+} from "react";
 import { useNavigate } from "react-router-dom";
 import { useSpotifyPlayerControls } from "../../hooks/useSpotifyPlayerControls";
 import { useSpotifyWebSocket } from "../../hooks/useSpotifyWebSocket";
@@ -63,6 +71,11 @@ interface QueueState {
   offset: number;
   status: QueueStatus;
 }
+interface TrackBlockRow {
+  track: ContentTrack;
+  index: number;
+  rowKey: string;
+}
 interface QueueGesture {
   rowKey: string;
   pointerId: number;
@@ -103,7 +116,19 @@ const FORMATTED_DATE_OPTIONS: Intl.DateTimeFormatOptions = {
 
 const formattedDates = new Map<string, string>();
 
-const ROW_TRANSITION_STYLE = { transition: "transform 0.2s ease-out" };
+const TRACKS_PER_BLOCK = 10;
+const TRACK_BLOCK_STYLE = {
+  display: "flow-root",
+  overflow: "clip",
+  overflowClipMargin: "20px",
+};
+
+const ROW_STYLE = { transition: "transform 0.2s ease-out" };
+const ROW_SWIPE_STYLE = {
+  ...ROW_STYLE,
+  overflow: "hidden",
+  borderRadius: "12px",
+};
 const TRACK_INDEX_STYLE = {
   minWidth: "3rem",
   fontSize: "32px",
@@ -119,6 +144,7 @@ const IDLE_QUEUE_SWIPE_STATE: QueueState = {
 const QUEUE_SUCCESS_FEEDBACK_DURATION_MS = 1000;
 const QUEUE_ERROR_FEEDBACK_DURATION_MS = 1400;
 const QUEUE_CLICK_SUPPRESSION_MS = 500;
+const QUEUE_SWIPE_SETTLE_DURATION_MS = 360;
 
 const getFormattedReleaseDate = (releaseDate?: string) => {
   if (!releaseDate) {
@@ -134,6 +160,329 @@ const getFormattedReleaseDate = (releaseDate?: string) => {
 
   return formattedDates.get(releaseDate);
 };
+
+const groupTracksIntoBlocks = (tracks: ContentTrack[]) => {
+  const blocks: TrackBlockRow[][] = [];
+  if (!Array.isArray(tracks)) return blocks;
+
+  tracks.forEach((track, index) => {
+    const blockIndex = Math.floor(index / TRACKS_PER_BLOCK);
+    blocks[blockIndex] ??= [];
+    if (track) {
+      const rowKey = `${track.uri || track.id || "track"}-${index}`;
+      blocks[blockIndex].push({ track, index, rowKey });
+    }
+  });
+
+  return blocks;
+};
+
+interface TrackRowHandlers {
+  onSelect: (track: ContentTrack, index: number, rowKey: string) => void;
+  onQueuePointerDown: (
+    event: ReactPointerEvent<HTMLDivElement>,
+    rowKey: string,
+    track: ContentTrack,
+  ) => void;
+  onQueuePointerMove: (
+    event: ReactPointerEvent<HTMLDivElement>,
+    rowKey: string,
+  ) => void;
+  onQueuePointerUp: (
+    event: ReactPointerEvent<HTMLDivElement>,
+    rowKey: string,
+    track: ContentTrack,
+  ) => void;
+  onQueuePointerCancel: (
+    event: ReactPointerEvent<HTMLDivElement>,
+    rowKey: string,
+  ) => void;
+}
+
+interface TrackRowProps extends TrackBlockRow, TrackRowHandlers {
+  isSelected: boolean;
+  isCurrentTrack: boolean;
+  isEpisode: boolean;
+  queueSwipe: QueueState | null;
+}
+
+interface TrackBlockProps extends TrackRowHandlers {
+  rows: TrackBlockRow[];
+  selectedTrackIndex: number;
+  currentlyPlayingTrackUri?: string | null;
+  isEpisode: boolean;
+  queueSwipe: QueueState | null;
+}
+
+const TrackRow = memo(function TrackRow({
+  track,
+  index,
+  rowKey,
+  isSelected,
+  isCurrentTrack,
+  isEpisode,
+  queueSwipe,
+  onSelect,
+  onQueuePointerDown,
+  onQueuePointerMove,
+  onQueuePointerUp,
+  onQueuePointerCancel,
+}: TrackRowProps) {
+  const [isQueueActionMounted, setIsQueueActionMounted] = useState(false);
+  const isQueueSwipeActive = queueSwipe !== null;
+
+  if (isQueueSwipeActive && !isQueueActionMounted) {
+    setIsQueueActionMounted(true);
+  }
+
+  useEffect(() => {
+    if (isQueueSwipeActive || !isQueueActionMounted) return;
+
+    const timer = setTimeout(
+      () => setIsQueueActionMounted(false),
+      QUEUE_SWIPE_SETTLE_DURATION_MS,
+    );
+    return () => clearTimeout(timer);
+  }, [isQueueSwipeActive, isQueueActionMounted]);
+
+  const queueSwipeOffset = queueSwipe?.offset ?? 0;
+  const queueStatus = queueSwipe?.status ?? "idle";
+  const queuePresentation = getQueueSwipePresentation(queueSwipeOffset);
+  const isQueueArmed =
+    queueStatus === "dragging" && shouldCommitQueueSwipe(queueSwipeOffset);
+  const queueStatusLabel =
+    queueStatus === "success"
+      ? `${track.name || "Track"} added to queue`
+      : queueStatus === "error"
+        ? `Could not add ${track.name || "track"} to queue`
+        : `Add ${track.name || "track"} to queue`;
+
+  return (
+    <div
+      className={`relative mb-5 transition-transform duration-200 ease-out ${
+        isSelected ? "scale-105" : ""
+      }`}
+      style={isQueueActionMounted ? ROW_SWIPE_STYLE : ROW_STYLE}
+      data-track-index={index}
+    >
+      {isQueueActionMounted && (
+        <div
+          className={`queue-swipe-action pointer-events-none absolute inset-y-0 right-0 z-20 flex items-center justify-center overflow-hidden rounded-r-xl ${
+            isQueueSwipeActive ? "queue-swipe-action-active" : ""
+          } ${
+            queueStatus === "dragging" ? "queue-swipe-action-dragging" : ""
+          } ${isQueueArmed ? "queue-swipe-action-armed" : ""} ${
+            queueStatus === "pending" ? "queue-swipe-action-pending" : ""
+          } ${
+            queueStatus === "success" ? "queue-swipe-action-success" : ""
+          } ${queueStatus === "error" ? "queue-swipe-action-error" : ""}`}
+          style={{
+            width: `${QUEUE_SWIPE_MAX_OFFSET}px`,
+            opacity: queuePresentation.panelOpacity,
+            transform: `translate3d(${QUEUE_SWIPE_MAX_OFFSET - queuePresentation.reveal}px, 0, 0)`,
+          }}
+          role={
+            queueStatus === "error"
+              ? "alert"
+              : queueStatus === "success"
+                ? "status"
+                : undefined
+          }
+          aria-label={
+            queueStatus === "success" || queueStatus === "error"
+              ? queueStatusLabel
+              : undefined
+          }
+          aria-hidden={
+            queueStatus === "success" || queueStatus === "error"
+              ? undefined
+              : true
+          }
+        >
+          <div
+            className="queue-swipe-icon-stage"
+            style={{
+              transform: `translate3d(${queuePresentation.iconTranslateX}px, 0, 0) scale(${queuePresentation.iconScale}) rotate(${queuePresentation.iconRotation}deg)`,
+            }}
+          >
+            <div
+              className={`queue-swipe-icon-bump ${
+                isQueueArmed ? "queue-swipe-icon-bump-armed" : ""
+              }`}
+            >
+              <PlaylistAddIcon
+                className={`queue-swipe-icon-layer h-9 w-9 text-white ${
+                  queueStatus === "dragging"
+                    ? "queue-swipe-icon-layer-visible"
+                    : "queue-swipe-icon-layer-hidden"
+                }`}
+              />
+              <span
+                className={`queue-swipe-icon-layer h-9 w-9 ${
+                  queueStatus === "pending"
+                    ? "queue-swipe-icon-layer-visible"
+                    : "queue-swipe-icon-layer-hidden"
+                }`}
+              >
+                <span className="queue-swipe-spinner" />
+              </span>
+              <CheckCircleIcon
+                className={`queue-swipe-icon-confirm queue-swipe-icon-layer h-9 w-9 text-white ${
+                  queueStatus === "success"
+                    ? "queue-swipe-icon-layer-visible"
+                    : "queue-swipe-icon-layer-hidden"
+                }`}
+              />
+              <AlertCircleIcon
+                className={`queue-swipe-icon-error queue-swipe-icon-layer h-9 w-9 text-white ${
+                  queueStatus === "error"
+                    ? "queue-swipe-icon-layer-visible"
+                    : "queue-swipe-icon-layer-hidden"
+                }`}
+              />
+            </div>
+          </div>
+        </div>
+      )}
+
+      <div
+        className={`queue-swipe-content relative z-10 flex select-none items-start ${
+          isQueueSwipeActive ? "queue-swipe-content-active" : ""
+        } ${queueStatus === "dragging" ? "queue-swipe-content-dragging" : ""} ${
+          queueStatus === "pending" ? "queue-swipe-content-committing" : ""
+        }`}
+        style={{
+          transform: queueSwipeOffset
+            ? `translate3d(${queueSwipeOffset}px, 0, 0)`
+            : undefined,
+          touchAction: "pan-y",
+        }}
+        onClick={() => onSelect(track, index, rowKey)}
+        onPointerDown={(event) => onQueuePointerDown(event, rowKey, track)}
+        onPointerMove={(event) => onQueuePointerMove(event, rowKey)}
+        onPointerUp={(event) => onQueuePointerUp(event, rowKey, track)}
+        onPointerCancel={(event) => onQueuePointerCancel(event, rowKey)}
+        onLostPointerCapture={(event) => onQueuePointerCancel(event, rowKey)}
+      >
+        <div
+          className="text-3xl font-semibold text-center text-white/60 mr-6 mt-3 flex justify-center"
+          style={TRACK_INDEX_STYLE}
+        >
+          {isCurrentTrack ? (
+            <div className="w-5">
+              <section>
+                <div className="wave0"></div>
+                <div className="wave1"></div>
+                <div className="wave2"></div>
+                <div className="wave3"></div>
+              </section>
+            </div>
+          ) : (
+            <p>{index + 1}</p>
+          )}
+        </div>
+
+        <div className="flex-grow" style={{ marginTop: "-6px" }}>
+          <div>
+            {isSelected ? (
+              <div
+                style={{
+                  fontSize: "32px",
+                  fontWeight: "580",
+                  maxWidth: "280px",
+                }}
+              >
+                <ScrollingText
+                  text={track.name || "Unknown Track"}
+                  className="text-white tracking-tight"
+                  maxWidth="280px"
+                  pauseDuration={1000}
+                  pixelsPerSecond={40}
+                />
+              </div>
+            ) : (
+              <p
+                className="text-white truncate tracking-tight"
+                style={{
+                  fontSize: "32px",
+                  fontWeight: "580",
+                  maxWidth: "280px",
+                }}
+              >
+                {track.name || "Unknown Track"}
+              </p>
+            )}
+          </div>
+          <div className="flex flex-wrap">
+            {isEpisode ? (
+              <p
+                className="text-white/60 truncate tracking-tight"
+                style={{ fontSize: "28px", fontWeight: "560" }}
+              >
+                {getFormattedReleaseDate(track.release_date)}
+              </p>
+            ) : (
+              track.artists &&
+              track.artists?.map((artist, artistIndex, artists) => (
+                <p
+                  key={artist?.id || `artist-${artistIndex}`}
+                  className={`text-white/60 truncate tracking-tight ${
+                    artistIndex < artists.length - 1 ? "mr-2" : ""
+                  }`}
+                  style={{ fontSize: "28px", fontWeight: "560" }}
+                >
+                  {artist?.name === null && artist?.type
+                    ? artist.type
+                    : artist?.name || "Unknown Artist"}
+                  {artistIndex < artists.length - 1 && ","}
+                </p>
+              ))
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+});
+
+const TrackBlock = memo(function TrackBlock({
+  rows,
+  selectedTrackIndex,
+  currentlyPlayingTrackUri,
+  isEpisode,
+  queueSwipe,
+  ...handlers
+}: TrackBlockProps) {
+  const blockRef = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    const block = blockRef.current;
+    if (!block) return;
+
+    block.style.contentVisibility = "visible";
+    const { height } = block.getBoundingClientRect();
+    block.style.containIntrinsicHeight = `${height}px`;
+    block.style.contentVisibility = "auto";
+  }, [rows.length]);
+
+  return (
+    <div ref={blockRef} style={TRACK_BLOCK_STYLE}>
+      {rows.map(({ track, index, rowKey }) => (
+        <TrackRow
+          key={`${track.id || "track"}-${index}`}
+          track={track}
+          index={index}
+          rowKey={rowKey}
+          isSelected={selectedTrackIndex === index}
+          isCurrentTrack={!!track.uri && track.uri === currentlyPlayingTrackUri}
+          isEpisode={isEpisode}
+          queueSwipe={queueSwipe?.rowKey === rowKey ? queueSwipe : null}
+          {...handlers}
+        />
+      ))}
+    </div>
+  );
+});
 
 const ContentView = ({
   contentId,
@@ -170,6 +519,9 @@ const ContentView = ({
     rowKey: string | null;
     until: number;
   }>({ rowKey: null, until: 0 });
+  const handleTrackPlayRef = useRef<
+    (track: ContentTrack, index: number) => Promise<void>
+  >(async () => {});
   const navigate = useNavigate();
 
   const { playTrack, error: playbackError } =
@@ -215,6 +567,8 @@ const ContentView = ({
   const imageAlt = useMemo(() => {
     return `${content?.name || "Unknown"} Cover`;
   }, [content?.name]);
+
+  const trackBlocks = useMemo(() => groupTracksIntoBlocks(tracks), [tracks]);
 
   const containerStyle = useMemo(() => ({ minWidth: "280px" }), []);
 
@@ -435,7 +789,6 @@ const ContentView = ({
         rawOffset: 0,
         offset: 0,
       };
-      setQueueSwipeState({ rowKey, offset: 0, status: "dragging" });
     },
     [clearQueueFeedbackTimer],
   );
@@ -557,24 +910,23 @@ const ContentView = ({
     [resetQueueSwipe],
   );
 
-  const handleTrackRowClick = (
-    track: ContentTrack,
-    index: number,
-    rowKey: string,
-  ) => {
-    const suppressedClick = suppressedTrackClickRef.current;
-    if (
-      suppressedClick.rowKey === rowKey &&
-      Date.now() <= suppressedClick.until
-    ) {
-      suppressedTrackClickRef.current = { rowKey: null, until: 0 };
-      return;
-    }
+  const handleTrackRowClick = useCallback(
+    (track: ContentTrack, index: number, rowKey: string) => {
+      const suppressedClick = suppressedTrackClickRef.current;
+      if (
+        suppressedClick.rowKey === rowKey &&
+        Date.now() <= suppressedClick.until
+      ) {
+        suppressedTrackClickRef.current = { rowKey: null, until: 0 };
+        return;
+      }
 
-    if (track.uri) {
-      handleTrackPlay(track, index);
-    }
-  };
+      if (track.uri) {
+        void handleTrackPlayRef.current(track, index);
+      }
+    },
+    [],
+  );
 
   const loadMoreTracks = useCallback(async () => {
     if (
@@ -1373,6 +1725,10 @@ const ContentView = ({
     }
   };
 
+  useEffect(() => {
+    handleTrackPlayRef.current = handleTrackPlay;
+  });
+
   if (isLoading) {
     return (
       <div className="flex flex-col md:flex-row pt-10 px-12 fadeIn-animation">
@@ -1544,228 +1900,29 @@ const ContentView = ({
         style={scrollContainerStyle}
         ref={tracksContainerRef}
       >
-        {(Array.isArray(tracks) ? tracks : []).map((track, index) => {
-          if (!track) return null;
-
-          const rowKey = `${track.uri || track.id || "track"}-${index}`;
-          const isActiveQueueSwipe = queueSwipeState.rowKey === rowKey;
-          const queueSwipeOffset = isActiveQueueSwipe
-            ? queueSwipeState.offset
-            : 0;
-          const queueStatus = isActiveQueueSwipe
-            ? queueSwipeState.status
-            : "idle";
-          const queuePresentation = getQueueSwipePresentation(queueSwipeOffset);
-          const isQueueArmed =
-            queueStatus === "dragging" &&
-            shouldCommitQueueSwipe(queueSwipeOffset);
-          const queueStatusLabel =
-            queueStatus === "success"
-              ? `${track.name || "Track"} added to queue`
-              : queueStatus === "error"
-                ? `Could not add ${track.name || "track"} to queue`
-                : `Add ${track.name || "track"} to queue`;
-
-          return (
-            <div
-              key={`${track.id || "track"}-${index}`}
-              className={`relative mb-5 overflow-hidden rounded-xl transition-transform duration-200 ease-out ${
-                selectedTrackIndex === index ? "scale-105" : ""
-              }`}
-              style={ROW_TRANSITION_STYLE}
-              data-track-index={index}
-            >
-              <div
-                className={`queue-swipe-action pointer-events-none absolute inset-y-0 right-0 z-20 flex items-center justify-center overflow-hidden rounded-r-xl ${
-                  isActiveQueueSwipe ? "queue-swipe-action-active" : ""
-                } ${
-                  queueStatus === "dragging"
-                    ? "queue-swipe-action-dragging"
-                    : ""
-                } ${isQueueArmed ? "queue-swipe-action-armed" : ""} ${
-                  queueStatus === "pending" ? "queue-swipe-action-pending" : ""
-                } ${
-                  queueStatus === "success" ? "queue-swipe-action-success" : ""
-                } ${queueStatus === "error" ? "queue-swipe-action-error" : ""}`}
-                style={{
-                  width: `${QUEUE_SWIPE_MAX_OFFSET}px`,
-                  opacity: queuePresentation.panelOpacity,
-                  transform: `translate3d(${QUEUE_SWIPE_MAX_OFFSET - queuePresentation.reveal}px, 0, 0)`,
-                }}
-                role={
-                  queueStatus === "error"
-                    ? "alert"
-                    : queueStatus === "success"
-                      ? "status"
-                      : undefined
-                }
-                aria-label={
-                  queueStatus === "success" || queueStatus === "error"
-                    ? queueStatusLabel
-                    : undefined
-                }
-                aria-hidden={
-                  queueStatus === "success" || queueStatus === "error"
-                    ? undefined
-                    : true
-                }
-              >
-                <div
-                  className="queue-swipe-icon-stage"
-                  style={{
-                    transform: `translate3d(${queuePresentation.iconTranslateX}px, 0, 0) scale(${queuePresentation.iconScale}) rotate(${queuePresentation.iconRotation}deg)`,
-                  }}
-                >
-                  <div
-                    className={`queue-swipe-icon-bump ${
-                      isQueueArmed ? "queue-swipe-icon-bump-armed" : ""
-                    }`}
-                  >
-                    <PlaylistAddIcon
-                      className={`queue-swipe-icon-layer h-9 w-9 text-white ${
-                        queueStatus === "dragging"
-                          ? "queue-swipe-icon-layer-visible"
-                          : "queue-swipe-icon-layer-hidden"
-                      }`}
-                    />
-                    <span
-                      className={`queue-swipe-icon-layer h-9 w-9 ${
-                        queueStatus === "pending"
-                          ? "queue-swipe-icon-layer-visible"
-                          : "queue-swipe-icon-layer-hidden"
-                      }`}
-                    >
-                      <span className="queue-swipe-spinner" />
-                    </span>
-                    <CheckCircleIcon
-                      className={`queue-swipe-icon-confirm queue-swipe-icon-layer h-9 w-9 text-white ${
-                        queueStatus === "success"
-                          ? "queue-swipe-icon-layer-visible"
-                          : "queue-swipe-icon-layer-hidden"
-                      }`}
-                    />
-                    <AlertCircleIcon
-                      className={`queue-swipe-icon-error queue-swipe-icon-layer h-9 w-9 text-white ${
-                        queueStatus === "error"
-                          ? "queue-swipe-icon-layer-visible"
-                          : "queue-swipe-icon-layer-hidden"
-                      }`}
-                    />
-                  </div>
-                </div>
-              </div>
-
-              <div
-                className={`queue-swipe-content relative z-10 flex select-none items-start ${
-                  isActiveQueueSwipe ? "queue-swipe-content-active" : ""
-                } ${
-                  queueStatus === "dragging"
-                    ? "queue-swipe-content-dragging"
-                    : ""
-                } ${
-                  queueStatus === "pending"
-                    ? "queue-swipe-content-committing"
-                    : ""
-                }`}
-                style={{
-                  transform: `translate3d(${queueSwipeOffset}px, 0, 0)`,
-                  touchAction: "pan-y",
-                }}
-                onClick={() => handleTrackRowClick(track, index, rowKey)}
-                onPointerDown={(event) =>
-                  handleQueuePointerDown(event, rowKey, track)
-                }
-                onPointerMove={(event) => handleQueuePointerMove(event, rowKey)}
-                onPointerUp={(event) =>
-                  handleQueuePointerUp(event, rowKey, track)
-                }
-                onPointerCancel={(event) =>
-                  handleQueuePointerCancel(event, rowKey)
-                }
-                onLostPointerCapture={(event) =>
-                  handleQueuePointerCancel(event, rowKey)
-                }
-              >
-                <div
-                  className="text-3xl font-semibold text-center text-white/60 mr-6 mt-3 flex justify-center"
-                  style={TRACK_INDEX_STYLE}
-                >
-                  {track.uri && track.uri === currentlyPlayingTrackUri ? (
-                    <div className="w-5">
-                      <section>
-                        <div className="wave0"></div>
-                        <div className="wave1"></div>
-                        <div className="wave2"></div>
-                        <div className="wave3"></div>
-                      </section>
-                    </div>
-                  ) : (
-                    <p>{index + 1}</p>
-                  )}
-                </div>
-
-                <div className="flex-grow" style={{ marginTop: "-6px" }}>
-                  <div>
-                    {selectedTrackIndex === index ? (
-                      <div
-                        style={{
-                          fontSize: "32px",
-                          fontWeight: "580",
-                          maxWidth: "280px",
-                        }}
-                      >
-                        <ScrollingText
-                          text={track.name || "Unknown Track"}
-                          className="text-white tracking-tight"
-                          maxWidth="280px"
-                          pauseDuration={1000}
-                          pixelsPerSecond={40}
-                        />
-                      </div>
-                    ) : (
-                      <p
-                        className="text-white truncate tracking-tight"
-                        style={{
-                          fontSize: "32px",
-                          fontWeight: "580",
-                          maxWidth: "280px",
-                        }}
-                      >
-                        {track.name || "Unknown Track"}
-                      </p>
-                    )}
-                  </div>
-                  <div className="flex flex-wrap">
-                    {contentType === "show" ? (
-                      <p
-                        className="text-white/60 truncate tracking-tight"
-                        style={{ fontSize: "28px", fontWeight: "560" }}
-                      >
-                        {getFormattedReleaseDate(track.release_date)}
-                      </p>
-                    ) : (
-                      track.artists &&
-                      track.artists?.map((artist, artistIndex, artists) => (
-                        <p
-                          key={artist?.id || `artist-${artistIndex}`}
-                          className={`text-white/60 truncate tracking-tight ${
-                            artistIndex < artists.length - 1 ? "mr-2" : ""
-                          }`}
-                          style={{ fontSize: "28px", fontWeight: "560" }}
-                        >
-                          {artist?.name === null && artist?.type
-                            ? artist.type
-                            : artist?.name || "Unknown Artist"}
-                          {artistIndex < artists.length - 1 && ","}
-                        </p>
-                      ))
-                    )}
-                  </div>
-                </div>
-              </div>
-            </div>
-          );
-        })}
+        {trackBlocks.map((rows, blockIndex) => (
+          <TrackBlock
+            key={blockIndex}
+            rows={rows}
+            selectedTrackIndex={
+              Math.floor(selectedTrackIndex / TRACKS_PER_BLOCK) === blockIndex
+                ? selectedTrackIndex
+                : -1
+            }
+            currentlyPlayingTrackUri={currentlyPlayingTrackUri}
+            isEpisode={contentType === "show"}
+            queueSwipe={
+              rows.some((row) => row.rowKey === queueSwipeState.rowKey)
+                ? queueSwipeState
+                : null
+            }
+            onSelect={handleTrackRowClick}
+            onQueuePointerDown={handleQueuePointerDown}
+            onQueuePointerMove={handleQueuePointerMove}
+            onQueuePointerUp={handleQueuePointerUp}
+            onQueuePointerCancel={handleQueuePointerCancel}
+          />
+        ))}
 
         {supportsLoadMore && (
           <div ref={loadMoreSentinelRef} style={{ height: 1 }} />

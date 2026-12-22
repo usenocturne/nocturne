@@ -1,6 +1,8 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { BrowserRouter as Router } from "react-router-dom";
 import Home from "./pages/Home";
+import { LazyBoundary } from "./components/common/ErrorBoundary";
+import ErrorScreen from "./components/common/ErrorScreen";
 import GradientBackground from "./components/common/GradientBackground";
 import { useGradientState } from "./hooks/useGradientState";
 import { DeviceSwitcherContext } from "./hooks/useSpotifyPlayerControls";
@@ -134,9 +136,9 @@ function MockingbirdPairingOverlay({ pin }: { pin: string }) {
           "'Circular Sp UI v3 T', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
       }}
     >
-      <React.Suspense fallback={null}>
+      <LazyBoundary>
         <LazyBTPairing pin={pin} />
-      </React.Suspense>
+      </LazyBoundary>
     </div>
   );
 }
@@ -166,9 +168,9 @@ function DeferredVoiceOverlay() {
   if (!state.isOpen && !hasOpened) return null;
 
   return (
-    <React.Suspense fallback={null}>
+    <LazyBoundary>
       <LazyVoiceOverlay />
-    </React.Suspense>
+    </LazyBoundary>
   );
 }
 
@@ -185,9 +187,9 @@ function DeferredNotificationsContainer() {
   if (notifications.length === 0 && !hasShown) return null;
 
   return (
-    <React.Suspense fallback={null}>
+    <LazyBoundary>
       <LazyNotificationsContainer />
-    </React.Suspense>
+    </LazyBoundary>
   );
 }
 
@@ -2028,9 +2030,13 @@ function AppContent() {
                       },
                     }}
                   >
-                    <React.Suspense fallback={<ScreenFallback />}>
+                    <LazyBoundary
+                      loadingFallback={<ScreenFallback />}
+                      errorFallback={<ErrorScreen />}
+                      resetKeys={[content.type, viewingContent?.id]}
+                    >
                       {content}
-                    </React.Suspense>
+                    </LazyBoundary>
                   </UIShell>
                   {showPairingOverlay && pairingRequest ? (
                     isMockingbird ? (
@@ -2038,48 +2044,48 @@ function AppContent() {
                         pin={pairingRequest.pairingKey ?? ""}
                       />
                     ) : (
-                      <React.Suspense fallback={null}>
+                      <LazyBoundary>
                         <LazyPairingScreen
                           pin={pairingRequest.pairingKey ?? ""}
                         />
-                      </React.Suspense>
+                      </LazyBoundary>
                     )
                   ) : null}
                   {displayNetworkBanner && (
-                    <React.Suspense fallback={null}>
+                    <LazyBoundary>
                       <LazyNetworkBanner
                         visible={displayNetworkBanner}
                         onClose={() => setShowNetworkBanner(false)}
                       />
-                    </React.Suspense>
+                    </LazyBoundary>
                   )}
                   {isDeviceSwitcherOpen && (
-                    <React.Suspense fallback={null}>
+                    <LazyBoundary>
                       <LazyDeviceSwitcherModal
                         isOpen={isDeviceSwitcherOpen}
                         onClose={handleCloseDeviceSwitcher}
                         initialDevices={prefetchedDevices}
                       />
-                    </React.Suspense>
+                    </LazyBoundary>
                   )}
                   {!showTutorial &&
                     (showGlobalMappingOverlay || hasShownMappingOverlay) && (
-                      <React.Suspense fallback={null}>
+                      <LazyBoundary>
                         <LazyButtonMappingOverlay
                           show={showGlobalMappingOverlay}
                           activeButton={globalActiveButton}
                         />
-                      </React.Suspense>
+                      </LazyBoundary>
                     )}
                   {(powerMenuVisible || hasOpenedPowerMenu) && (
-                    <React.Suspense fallback={null}>
+                    <LazyBoundary>
                       <LazyPowerMenuOverlay
                         show={powerMenuVisible}
                         onShutdown={handleShutdown}
                         onReboot={handleReboot}
                         onClose={() => setPowerMenuVisible(false)}
                       />
-                    </React.Suspense>
+                    </LazyBoundary>
                   )}
                 </div>
               </main>
@@ -2094,7 +2100,7 @@ function AppContent() {
                   onDecline={declinePhoneCall}
                 />
               ) : presentedIncomingCall ? (
-                <React.Suspense fallback={null}>
+                <LazyBoundary>
                   <LazyIncomingCallOverlay
                     call={presentedIncomingCall}
                     pendingAction={pendingPhoneCallAction}
@@ -2102,7 +2108,7 @@ function AppContent() {
                     onAccept={acceptPhoneCall}
                     onDecline={declinePhoneCall}
                   />
-                </React.Suspense>
+                </LazyBoundary>
               ) : null}
               {displaySleepOverlayVisible && (
                 <div

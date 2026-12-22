@@ -2,6 +2,8 @@ import type { ReactNode } from "react";
 import type { MockingbirdShellProps } from "./ui/MockingbirdShell";
 import React from "react";
 import type { PhoneCallOverlayProps } from "../hooks/usePhoneCalls";
+import { LazyBoundary } from "../components/common/ErrorBoundary";
+import ErrorScreen from "../components/common/ErrorScreen";
 
 const MockingbirdShell = React.lazy(() => import("./ui/MockingbirdShell"));
 const MockingbirdIncomingCallOverlay = React.lazy(
@@ -12,9 +14,9 @@ export function MockingbirdPhoneCallOverlay(props: PhoneCallOverlayProps) {
   if (!props.call) return null;
 
   return (
-    <React.Suspense fallback={null}>
+    <LazyBoundary>
       <MockingbirdIncomingCallOverlay {...props} />
-    </React.Suspense>
+    </LazyBoundary>
   );
 }
 
@@ -54,8 +56,11 @@ export default function UIShell({
   }
 
   return (
-    <React.Suspense fallback={<SplashFallback />}>
+    <LazyBoundary
+      loadingFallback={<SplashFallback />}
+      errorFallback={<ErrorScreen />}
+    >
       <MockingbirdShell {...mockingbirdProps} />
-    </React.Suspense>
+    </LazyBoundary>
   );
 }

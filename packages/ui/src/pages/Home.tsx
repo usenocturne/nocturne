@@ -5,14 +5,9 @@ import type {
   SpotifyPlaybackState,
   StateSetter,
 } from "../types";
-import {
-  lazy,
-  Suspense,
-  useCallback,
-  useEffect,
-  useMemo,
-  useState,
-} from "react";
+import { lazy, useCallback, useEffect, useMemo, useState } from "react";
+import { LazyBoundary } from "../components/common/ErrorBoundary";
+import ErrorScreen from "../components/common/ErrorScreen";
 import Sidebar from "../components/common/navigation/Sidebar";
 import { useSpotifyPlayerControls } from "../hooks/useSpotifyPlayerControls";
 import {
@@ -259,14 +254,20 @@ export default function Home({
         </div>
 
         <div className="h-screen overflow-y-auto overflow-x-hidden">
-          <Suspense fallback={<SectionFallback />}>{renderContent()}</Suspense>
+          <LazyBoundary
+            loadingFallback={<SectionFallback />}
+            errorFallback={<ErrorScreen />}
+            resetKeys={[activeSection]}
+          >
+            {renderContent()}
+          </LazyBoundary>
         </div>
       </div>
 
       {showDonationModal && (
-        <Suspense fallback={null}>
+        <LazyBoundary>
           <DonationQRModal onClose={() => setShowDonationModal(false)} />
-        </Suspense>
+        </LazyBoundary>
       )}
     </div>
   );

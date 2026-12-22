@@ -55,7 +55,7 @@ main.tsx
 
 Overlays render outside the switch: `PairingScreen`/`MockingbirdPairingOverlay`, `NetworkBanner`, `DeviceSwitcherModal`, `ButtonMappingOverlay`, `PowerMenuOverlay`, `VoiceOverlay`, `NotificationsContainer`.
 
-The splash, provider state, notification bridge, Recents, and shared shell stay in the entry bundle. Tutorial, content, Now Playing, Settings, inactive Home sections, and normally closed overlays use `React.lazy` with local Suspense boundaries. Event state remains eager, and overlays with exit animations stay mounted after their first use.
+The splash, provider state, notification bridge, Recents, and shared shell stay in the entry bundle. Tutorial, content, Now Playing, Settings, inactive Home sections, and normally closed overlays use `React.lazy` inside a local `LazyBoundary` (`components/common/ErrorBoundary.tsx`), never a bare `Suspense`. A failed chunk or render shows `ErrorScreen` for a full screen and hides an overlay, instead of unmounting the whole UI. Event state remains eager, and overlays with exit animations stay mounted after their first use.
 
 `IncomingCallOverlay` is the highest interactive UI layer. It renders above voice and notifications, but below the display sleep blackout. A native phone incoming call wakes the display, suppresses voice, pauses idle locking, and closes power and device switcher overlays.
 
