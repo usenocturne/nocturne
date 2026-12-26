@@ -243,3 +243,34 @@ async fn identification_rejected_propagates_failed_param_ids() {
     }
     assert!(matches!(h.next_event().await, SessionEvent::LinkDown(_)));
 }
+
+#[tokio::test]
+async fn bad_push_fields_do_not_end_the_session() {
+    use iap2_rs::csm::{
+        device::DeviceInformationUpdate, now_playing::NowPlayingUpdate, telephony::CallStateUpdate,
+        CsmParam,
+    };
+
+    let mut h = Harness::establish(FakeMfi::ok()).await;
+    for msg_id in [
+        DeviceInformationUpdate::CSM_MSG_ID,
+        CallStateUpdate::CSM_MSG_ID,
+        NowPlayingUpdate::CSM_MSG_ID,
+    ] {
+        h.send_csm(CsmFrame {
+            msg_id,
+            params: vec![CsmParam {
+                id: 0,
+                payload: Bytes::from_static(&[0xff]),
+            }],
+        })
+        .await;
+    }
+    h.send_csm(DeviceInformationUpdate {
+        device_name: "Phone".to_owned(),
+    })
+    .await;
+    assert!(
+        matches!(h.next_event().await, SessionEvent::DeviceName(name) if name.device_name == "Phone")
+    );
+}

@@ -162,14 +162,6 @@ export function SettingsProvider({ children }: ChildrenProps) {
     });
   }, []);
 
-  useEffect(() => {
-    if (appPlatform === null) return;
-    if (!isMicLocked) return;
-    sendNocturneWsRequest("wakeword.pause", {}).catch((err) => {
-      console.error("Failed to sync microphone runtime state (mic lock):", err);
-    });
-  }, [appPlatform, isMicLocked]);
-
   const updateSetting: SettingsContextValue["updateSetting"] = (key, value) => {
     if (key === "foregroundAppLaunchEnabled") {
       if (typeof value === "boolean")

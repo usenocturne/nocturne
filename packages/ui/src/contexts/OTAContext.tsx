@@ -38,6 +38,7 @@ export interface AvailableUpdate {
 export interface OTAState {
   // Install progress (driven by the daemon's `ota.*` events).
   isActive: boolean;
+  isRestored: boolean;
   updateId: string | null;
   kind: string | null;
   version: string | null;
@@ -68,6 +69,7 @@ const OTAContext = createContext<OTAContextValue | null>(null);
 
 export const INITIAL_OTA_STATE: OTAState = {
   isActive: false,
+  isRestored: false,
   updateId: null,
   kind: null,
   version: null,
@@ -109,6 +111,7 @@ export function restorePersistedOtaState(
     return {
       ...INITIAL_OTA_STATE,
       isActive: saved.isActive === true,
+      isRestored: true,
       updateId: saved.updateId,
       kind: typeof saved.kind === "string" ? saved.kind : null,
       version: typeof saved.version === "string" ? saved.version : null,
@@ -344,6 +347,7 @@ export function reconcileRestoredInstalledOtaState(
   if (state.isActive && isOtaTargetInstalled(installedVersion, state.version)) {
     return {
       ...state,
+      isRestored: false,
       isActive: false,
       isInstallPending: false,
       isComplete: true,
@@ -471,7 +475,8 @@ function normalizeOtaCheckResult(
       : null;
   const checkError =
     reportedError ??
-    (available && (!checkedVersion || !checkedKind)
+    (typeof data.available !== "boolean" ||
+    (available && (!checkedVersion || !checkedKind))
       ? "The update service returned incomplete release metadata."
       : null);
 
@@ -532,12 +537,19 @@ export function reduceOtaLifecycleEvent(
         },
       };
     }
+    const version = displayVersion(data.version);
+    const available =
+      state.available?.kind === kind &&
+      (!version || isOtaTargetInstalled(version, state.available.version))
+        ? state.available
+        : null;
     return {
       ...INITIAL_OTA_STATE,
       isActive: true,
       updateId,
       kind,
-      version: displayVersion(data.version) ?? state.available?.version ?? null,
+      available,
+      version: version ?? available?.version ?? null,
       phase: "Starting...",
     };
   }
@@ -546,6 +558,7 @@ export function reduceOtaLifecycleEvent(
     if (!state.isActive || !state.updateId) return state;
     return {
       ...state,
+      isRestored: false,
       phase: typeof data.phase === "string" ? data.phase : state.phase,
       percent: typeof data.percent === "number" ? data.percent : state.percent,
       etaMs: typeof data.etaMs === "number" ? data.etaMs : null,
@@ -559,8 +572,12 @@ export function reduceOtaLifecycleEvent(
   }
 
   if (topic === "ota.error") {
+    const rejectedTarget = data.code === "unknownUpdate";
     return {
       ...state,
+      available: rejectedTarget ? null : state.available,
+      lastCheckResult: rejectedTarget ? null : state.lastCheckResult,
+      isRestored: false,
       isActive: false,
       isChecking: false,
       isInstallPending: false,
@@ -581,6 +598,8 @@ export function reduceOtaLifecycleEvent(
     return {
       ...state,
       version: displayVersion(data.version) ?? state.version,
+      isRestored: false,
+      available: null,
       isActive: false,
       isInstallPending: false,
       isComplete: true,
@@ -617,13 +636,10 @@ export function OTAProvider({ children, initialDataLoaded }: OTAProviderProps) {
     if (wsConnected) refetchInfo();
   }, [wsConnected, refetchInfo]);
 
-  const restoredOtaStateRef = useRef(false);
   const installedImageReconciliationPendingRef = useRef(false);
-  const [otaState, setOtaState] = useState<OTAState>(() => {
-    const restored = restorePersistedOtaState();
-    restoredOtaStateRef.current = restored.isActive || restored.isComplete;
-    return restored;
-  });
+  const [otaState, setOtaState] = useState<OTAState>(() =>
+    restorePersistedOtaState(),
+  );
   const activeUpdateIdRef = useRef(otaState.updateId);
 
   useEffect(() => {
@@ -737,7 +753,6 @@ export function OTAProvider({ children, initialDataLoaded }: OTAProviderProps) {
   );
 
   const markLiveOtaEvent = useCallback(() => {
-    restoredOtaStateRef.current = false;
     installedImageReconciliationPendingRef.current = false;
     clearActiveRecoveryTimeout();
   }, [clearActiveRecoveryTimeout]);
@@ -778,6 +793,7 @@ export function OTAProvider({ children, initialDataLoaded }: OTAProviderProps) {
         return;
       }
 
+      if (topic === "ota.progress" && !Number.isFinite(data.percent)) return;
       if (topic === "ota.complete") {
         const completedUpdateId =
           typeof data.updateId === "string" ? data.updateId : null;
@@ -862,6 +878,7 @@ export function OTAProvider({ children, initialDataLoaded }: OTAProviderProps) {
         markCheckFailure("The update service is not connected.");
         return;
       }
+      startupDiscoveryRef.current = true;
       checkTimeoutRef.current = setTimeout(
         () => markCheckFailure("The update check timed out."),
         CHECK_TIMEOUT_MS,
@@ -967,7 +984,6 @@ export function OTAProvider({ children, initialDataLoaded }: OTAProviderProps) {
 
   const clearOtaProgress = useCallback(() => {
     startupDiscoveryRef.current = true;
-    restoredOtaStateRef.current = false;
     installedImageReconciliationPendingRef.current = false;
     clearCheckTimeout();
     clearInstallTimeout();
@@ -982,7 +998,7 @@ export function OTAProvider({ children, initialDataLoaded }: OTAProviderProps) {
   }, [clearActiveRecoveryTimeout, clearCheckTimeout, clearInstallTimeout]);
 
   useEffect(() => {
-    if (restoredOtaStateRef.current) {
+    if (otaState.isRestored) {
       const reconciledState = reconcileRestoredInstalledOtaState(
         otaState,
         currentVersion,
@@ -994,7 +1010,6 @@ export function OTAProvider({ children, initialDataLoaded }: OTAProviderProps) {
       if (reconciledState !== otaState) {
         installedImageReconciliationPendingRef.current =
           reconciledState === INITIAL_OTA_STATE;
-        restoredOtaStateRef.current = false;
         activeUpdateIdRef.current = null;
         clearActiveRecoveryTimeout();
         setOtaState(reconciledState);
@@ -1006,7 +1021,7 @@ export function OTAProvider({ children, initialDataLoaded }: OTAProviderProps) {
       !appReadyState.ready ||
       !currentVersion ||
       !otaState.isActive ||
-      !restoredOtaStateRef.current
+      !otaState.isRestored
     ) {
       clearActiveRecoveryTimeout();
       return;
@@ -1014,11 +1029,9 @@ export function OTAProvider({ children, initialDataLoaded }: OTAProviderProps) {
     clearActiveRecoveryTimeout();
     activeRecoveryTimeoutRef.current = setTimeout(() => {
       activeRecoveryTimeoutRef.current = null;
-      if (!restoredOtaStateRef.current) return;
-      restoredOtaStateRef.current = false;
       activeUpdateIdRef.current = null;
       setOtaState((prev) =>
-        prev.isActive
+        prev.isActive && prev.isRestored
           ? {
               ...INITIAL_OTA_STATE,
               error: {
@@ -1040,6 +1053,7 @@ export function OTAProvider({ children, initialDataLoaded }: OTAProviderProps) {
     imageVersion,
     otaState.isActive,
     otaState.isComplete,
+    otaState.isRestored,
     otaState.kind,
     otaState.version,
     wsConnected,
@@ -1170,11 +1184,15 @@ export function OTAProvider({ children, initialDataLoaded }: OTAProviderProps) {
       !autoUpdateEnabled ||
       !wsConnected ||
       !appReadyState.ready ||
-      otaState.isInstallPending ||
-      !shouldAutoInstallUpdate(autoUpdateEnabled, otaState.available)
+      otaState.isInstallPending
     ) {
       return;
     }
+    if (otaState.error?.code === "unknownUpdate") {
+      if (!automaticCheckReady || !canStartDiscovery) return;
+      return scheduleInstallRetry(runScheduledCheck);
+    }
+    if (!shouldAutoInstallUpdate(autoUpdateEnabled, otaState.available)) return;
     return scheduleInstallRetry(() => {
       setInstallRetry((prev) => ({ ...prev, pending: false }));
       startInstall(normalizeCurrentVersion(currentVersion));
@@ -1182,11 +1200,15 @@ export function OTAProvider({ children, initialDataLoaded }: OTAProviderProps) {
   }, [
     appReadyState.ready,
     autoUpdateEnabled,
+    automaticCheckReady,
+    canStartDiscovery,
     currentVersion,
     installRetry.generation,
     installRetry.pending,
     otaState.available,
+    otaState.error?.code,
     otaState.isInstallPending,
+    runScheduledCheck,
     startInstall,
     wsConnected,
   ]);

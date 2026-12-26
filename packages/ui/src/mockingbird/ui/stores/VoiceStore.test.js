@@ -1,4 +1,14 @@
-import { afterEach, beforeAll, describe, expect, test } from "bun:test";
+import {
+  afterEach,
+  beforeAll,
+  describe,
+  expect,
+  mock,
+  spyOn,
+  test,
+} from "bun:test";
+import { captureTimers } from "../../../../test/timers";
+import * as bridge from "../../../hooks/useNocturned";
 import VoiceStore from "./VoiceStore";
 
 beforeAll(() => {
@@ -106,3 +116,103 @@ describe("Mockingbird voice session binding from ai.state", () => {
     expect(store._captureTimeoutId).toBeNull();
   });
 });
+
+for (const timeout of ["capture", "AI"]) {
+  test(`retry after ${timeout} timeout accepts the new voice session`, () => {
+    const store = createStore();
+    const timers = captureTimers();
+    const request = spyOn(bridge, "sendNocturneWsRequest").mockResolvedValue(
+      {},
+    );
+    try {
+      store.onWakeWord();
+      if (timeout === "AI")
+        store.onAIState({ state: "thinking", session_id: "old" });
+      timers.fire(store._captureTimeoutId ?? store._aiTimeoutId);
+      expect(store.error).toBeTruthy();
+      store.retry();
+      expect(request).toHaveBeenCalledWith("audio.record.start", {});
+      store.onAIState({ state: "thinking", session_id: "retry" });
+      store.onTranscription({
+        session_id: "retry",
+        transcript: "new words",
+        is_final: true,
+      });
+      expect(store.currentSessionId).toBe("retry");
+      expect(store.state.asr.transcript).toBe("new words");
+      expect(store.error).toBeFalsy();
+    } finally {
+      timers.restore();
+      request.mockRestore();
+    }
+  });
+}
+
+test("platform and subscription independently lock the mic without changing mute preference", () => {
+  let ready, subscription;
+  const removeReady = mock();
+  const removeSubscription = mock();
+  const platform = spyOn(bridge, "subscribeAppReadyState").mockImplementation(
+    (listener) => {
+      ready = listener;
+      return removeReady;
+    },
+  );
+  const status = spyOn(
+    bridge,
+    "subscribeAppSubscribedState",
+  ).mockImplementation((listener) => {
+    subscription = listener;
+    return removeSubscription;
+  });
+  try {
+    const store = createStore();
+    ready({ platform: "ios" });
+    expect(subscription).toBeFunction();
+    subscription({ subscribed: false });
+    expect(store.isMicLocked).toBe(true);
+    ready({ platform: "android" });
+    expect(store.isMicLocked).toBe(true);
+    ready({ platform: "macos" });
+    subscription({ subscribed: true });
+    expect(store.isMicLocked).toBe(true);
+    ready({ platform: "ios" });
+    expect(store.isMicLocked).toBe(false);
+    expect(store.isMicMuted).toBe(false);
+    store.dispose();
+    expect(removeReady).toHaveBeenCalledTimes(1);
+    expect(removeSubscription).toHaveBeenCalledTimes(1);
+  } finally {
+    platform.mockRestore();
+    status.mockRestore();
+  }
+});
+
+for (const dismissal of ["cancel", "timeout"]) {
+  test(`a new wake word survives the previous ${dismissal} animation`, () => {
+    const store = createStore();
+    const timers = captureTimers();
+    const request = spyOn(bridge, "sendNocturneWsRequest").mockResolvedValue(
+      {},
+    );
+    try {
+      store.onWakeWord();
+      if (dismissal === "cancel") store.cancel();
+      else {
+        timers.fire(store._captureTimeoutId);
+        timers.fire(store._closeTimeoutId);
+      }
+      const exit = timers.ids(300)[0];
+      expect(exit).toBeDefined();
+      store.onWakeWord();
+      store.onTranscription({ session_id: "new", transcript: "listening" });
+      timers.fire(exit);
+      expect(store.currentSessionId).toBe("new");
+      expect(store.state.asr.transcript).toBe("listening");
+      expect(store._captureTimeoutId).not.toBeNull();
+    } finally {
+      timers.restore();
+      request.mockRestore();
+    }
+  });
+}

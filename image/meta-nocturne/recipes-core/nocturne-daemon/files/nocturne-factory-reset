@@ -29,6 +29,7 @@ clear_children "$(path /var/nocturne)"
 
 rm -f \
   "$(path /var/lib/nocturne/known-macos-connectors.json)" \
+  "$(path /var/lib/nocturne/app-launch.json)" \
   "$(path /var/lib/nocturne/ota-current.json)"
 rm -f "$marker"
 sync

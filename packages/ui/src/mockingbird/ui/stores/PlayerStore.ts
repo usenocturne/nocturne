@@ -19,11 +19,9 @@ type PlayerState = {
 };
 
 class PlayerStore {
-  declare state: PlayerState;
+  state = this.getInitialState();
   declare socket: MiddlewareSocket;
   declare contextTitle: string | undefined;
-  declare currentTrackUri: string | undefined;
-  declare currentTrackUid: string | undefined;
   declare currentTrackPosition: number | undefined;
   declare onContextChange:
     | ((callback: (uri: string) => void) => () => void)
@@ -47,8 +45,6 @@ class PlayerStore {
       interappActions: false,
       socket: false,
     });
-
-    this.state = this.getInitialState();
   }
 
   getInitialState(): PlayerState {
@@ -70,6 +66,14 @@ class PlayerStore {
     return this.state.track || {};
   }
 
+  get currentTrackUri() {
+    return this.currentTrack.uri;
+  }
+
+  get currentTrackUid() {
+    return this.currentTrack.uid;
+  }
+
   get currentContextItem() {
     return {
       uri: this.contextUri,
@@ -86,7 +90,7 @@ class PlayerStore {
   }
 
   get isPlayingSpotify() {
-    return !this.isOtherMediaPlaying;
+    return this.state.is_playing && !this.isOtherMediaPlaying;
   }
 
   get isOtherMediaPlaying() {

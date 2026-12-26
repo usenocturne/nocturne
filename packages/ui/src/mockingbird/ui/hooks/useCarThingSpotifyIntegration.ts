@@ -48,12 +48,40 @@ const getArtistNames = (
   return artistName;
 };
 
-const getPlaylistName = async (context: SpotifyPlaybackState["context"]) => {
-  if (!context?.uri) return null;
+const localContextTitle = (
+  playback: SpotifyPlaybackState | null | undefined,
+) => {
+  if (!playback?.item) return "";
+  const { context, item } = playback;
+  if (!context) {
+    if (playback.actions?.disallows?.toggling_shuffle) return "Queue";
+    return item.type === "episode"
+      ? item.show?.name || ""
+      : item.album?.name || "";
+  }
+  switch (context.type) {
+    case "show":
+    case "episode":
+      return item.show?.name || item.album?.name || "";
+    case "track":
+    case "album":
+    case "search":
+      return item.album?.name || "";
+    case "artist":
+      return getArtistNames("", item.artists);
+    case "station":
+      return null;
+  }
+  if (context.type === "collection" || context.uri?.includes(":collection")) {
+    return context.uri?.includes("your-episodes")
+      ? "Your Episodes"
+      : "Liked Songs";
+  }
+  return null;
+};
 
+const getPlaylistName = async (contextUri: string) => {
   try {
-    const contextUri = context.uri;
-
     if (contextUri.includes("spotify:playlist:")) {
       const playlistId = contextUri.replace("spotify:playlist:", "");
       /** @type {SpotifyPlaylistGetRequest} */
@@ -101,6 +129,11 @@ const getPlaylistName = async (context: SpotifyPlaybackState["context"]) => {
   return null;
 };
 
+const bindUri = <T>(
+  action: ((uri: string) => T) | undefined,
+  uri: string | undefined,
+) => (action && uri ? () => action(uri) : undefined);
+
 export function useCarThingSpotifyIntegration(
   carThingStores: RootStore,
   currentPlayback: SpotifyPlaybackState | null | undefined,
@@ -112,9 +145,20 @@ export function useCarThingSpotifyIntegration(
   const skipToPrevious = playerControls?.skipToPrevious;
   const toggleShuffle = playerControls?.toggleShuffle;
   const likeTarget = playerControls?.likeTarget;
-  const likeCurrentItem = playerControls?.likeCurrentItem;
-  const unlikeCurrentItem = playerControls?.unlikeCurrentItem;
-  const checkCurrentItemLiked = playerControls?.checkCurrentItemLiked;
+  const item = currentPlayback?.item;
+  const episodeUri =
+    item?.type === "episode" && !item.is_phone_media
+      ? item.uri || (item.id && `spotify:episode:${item.id}`)
+      : undefined;
+  const likeCurrentItem =
+    bindUri(playerControls?.likeTrack, episodeUri) ??
+    playerControls?.likeCurrentItem;
+  const unlikeCurrentItem =
+    bindUri(playerControls?.unlikeTrack, episodeUri) ??
+    playerControls?.unlikeCurrentItem;
+  const checkCurrentItemLiked =
+    bindUri(playerControls?.checkIsTrackLiked, episodeUri) ??
+    playerControls?.checkCurrentItemLiked;
   const seekToPosition = playerControls?.seekToPosition;
   const setRepeatMode = playerControls?.setRepeatMode;
   const setVolume = playerControls?.setVolume;
@@ -146,15 +190,42 @@ export function useCarThingSpotifyIntegration(
     null,
   );
   const lastTrackId = useRef<string | null | undefined>(null);
+  const previousSkip = useRef<Promise<boolean> | undefined>(undefined);
   const lastSeekPositionRef = useRef<number | null>(null);
   const lastSeekTimeRef = useRef(0);
   const currentImageUrlsRef = useRef<string[]>([]);
   const shouldInjectPushedArtworkRef = useRef(false);
   const volumeRef = useRef(50);
+  const lastMutedDeviceRef = useRef<string | null>(null);
   const volumeDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const acceptedPhoneVolumeRef = useRef<number | null>(null);
   const phoneVolumeInteractionUntilRef = useRef(0);
   const pendingPhoneVolumeReportRef = useRef<number | null>(null);
+
+  const contextUri = currentPlayback?.context?.uri || "";
+  const isStation = currentPlayback?.context?.type === "station";
+  const localTitle = localContextTitle(currentPlayback);
+  useEffect(() => {
+    const { playingInfoUiState } = carThingStores.npvStore;
+    runInAction(() => {
+      playingInfoUiState.contextHeaderTitle =
+        localTitle ?? (isStation ? "Radio" : "");
+    });
+    if (localTitle !== null || !contextUri) return;
+
+    let cancelled = false;
+    getPlaylistName(contextUri).then((name) => {
+      if (cancelled || !name) return;
+      runInAction(() => {
+        playingInfoUiState.contextHeaderTitle = isStation
+          ? `Radio · ${name}`
+          : name;
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [carThingStores, contextUri, isStation, localTitle]);
 
   useEffect(() => {
     if (!carThingStores || !currentPlayback?.item) {
@@ -175,7 +246,10 @@ export function useCarThingSpotifyIntegration(
     runInAction(() => {
       if (currentItem) {
         if (trackChanged) {
-          npvStore.playingInfoUiState.swipeHandler.setSwipeDirection("LEFT");
+          npvStore.playingInfoUiState.swipeHandler.setSwipeDirection(
+            previousSkip.current ? "RIGHT" : "LEFT",
+          );
+          previousSkip.current = undefined;
         }
         lastTrackId.current = currentTrackId;
 
@@ -190,68 +264,6 @@ export function useCarThingSpotifyIntegration(
             currentItem.artists,
           );
         }
-        const getContextTitle = async () => {
-          const contextType = currentPlayback.context?.type;
-          const contextUri = currentPlayback.context?.uri || "";
-
-          if (
-            !currentPlayback.context &&
-            currentPlayback.actions?.disallows?.toggling_shuffle
-          ) {
-            return "Queue";
-          }
-
-          if (!currentPlayback.context) {
-            if (currentItem.type === "episode") {
-              return currentItem.show?.name || "";
-            }
-            return currentItem.album?.name || "";
-          }
-
-          if (contextType === "show" || contextType === "episode") {
-            return currentItem.show?.name || currentItem.album?.name || "";
-          }
-
-          if (
-            contextType === "track" ||
-            contextType === "album" ||
-            contextType === "search"
-          ) {
-            return currentItem.album?.name || "";
-          }
-
-          if (contextType === "artist") {
-            return getArtistNames("", currentItem.artists) || "";
-          }
-
-          if (contextType === "station") {
-            const contextTitle = await getPlaylistName(currentPlayback.context);
-            return !contextTitle ? "Radio" : `Radio · ${contextTitle}`;
-          }
-
-          if (
-            contextType === "collection" ||
-            contextUri.includes(":collection")
-          ) {
-            return contextUri.includes("your-episodes")
-              ? "Your Episodes"
-              : "Liked Songs";
-          }
-
-          const contextTitle = await getPlaylistName(currentPlayback.context);
-          if (contextTitle) {
-            return contextTitle;
-          }
-
-          return "";
-        };
-
-        getContextTitle().then((title) => {
-          runInAction(() => {
-            npvStore.playingInfoUiState.contextHeaderTitle = title;
-          });
-        });
-
         let imageUri = "";
         const rawImages =
           currentItem.type === "episode"
@@ -386,7 +398,15 @@ export function useCarThingSpotifyIntegration(
         npvStore.volumeUiState.isPlayingSpotify = !isOtherMedia;
 
         const deviceVolume = currentPlayback.device?.volume_percent;
-        if (typeof deviceVolume === "number" && !volumeDebounceRef.current) {
+        const deviceId = currentPlayback.device?.id ?? "";
+        const muted =
+          deviceVolume === 0 && lastMutedDeviceRef.current !== deviceId;
+        lastMutedDeviceRef.current = deviceVolume === 0 ? deviceId : null;
+        if (
+          typeof deviceVolume === "number" &&
+          Number.isFinite(deviceVolume) &&
+          (muted || !volumeDebounceRef.current)
+        ) {
           volumeRef.current = deviceVolume;
           const pct = deviceVolume / 100;
           npvStore.volumeUiState.displayVolume = pct;
@@ -458,7 +478,7 @@ export function useCarThingSpotifyIntegration(
     }
 
     const likeIdentity = likeTarget
-      ? `${likeTarget.source}:${likeTarget.reference || currentItem?.uri || currentTrackId}`
+      ? `${likeTarget.source}:${episodeUri || likeTarget.reference || currentItem?.uri || currentTrackId}`
       : null;
     if (likeTarget?.source === "phone_media" && likeIdentity) {
       const trackChanged = likeIdentity !== lastCheckedTrackId.current;
@@ -528,27 +548,18 @@ export function useCarThingSpotifyIntegration(
           pausePlayback?.();
         }
       };
-      npvStore.controlButtonsUiState.handleSkipNextClick = () => {
-        npvStore.playingInfoUiState.swipeHandler.setSwipeDirection("LEFT");
-        if (carThingStores.playerStore.isOtherMediaPlaying) {
-          phoneMediaNext?.();
-        } else {
-          skipToNext?.();
-        }
-      };
+      npvStore.controlButtonsUiState.handleSkipNextClick = () =>
+        npvStore.npvController.next();
       npvStore.controlButtonsUiState.handleSkipPrevClick = () => {
-        if (carThingStores.playerStore.isOtherMediaPlaying) {
-          phoneMediaPrevious?.();
+        if (
+          !carThingStores.playerStore.isOtherMediaPlaying &&
+          (currentPlayback?.progress_ms || 0) > 3000
+        ) {
+          seekToPosition?.(0);
+          lastSeekPositionRef.current = 0;
+          lastSeekTimeRef.current = Date.now();
         } else {
-          const progressMs = currentPlayback?.progress_ms || 0;
-          if (progressMs > 3000) {
-            seekToPosition?.(0);
-            lastSeekPositionRef.current = 0;
-            lastSeekTimeRef.current = Date.now();
-          } else {
-            npvStore.playingInfoUiState.swipeHandler.setSwipeDirection("RIGHT");
-            skipToPrevious?.();
-          }
+          npvStore.npvController.previous();
         }
       };
       npvStore.controlButtonsUiState.handleShuffleClick = () =>
@@ -626,22 +637,6 @@ export function useCarThingSpotifyIntegration(
         seekToPosition?.(newPosition);
       };
 
-      npvStore.controlButtonsUiState.handleAddToSavedEpisodesClick =
-        async () => {
-          runInAction(() => {
-            npvStore.controlButtonsUiState.isSaved = true;
-          });
-        };
-
-      npvStore.controlButtonsUiState.handleRemoveFromSavedEpisodesClick =
-        async () => {
-          runInAction(() => {
-            npvStore.controlButtonsUiState.isSaved = false;
-          });
-        };
-    });
-
-    runInAction(() => {
       npvStore.controlButtonsUiState.handleLikeClick = async () => {
         if (likeCurrentItem) {
           const wasSaved = npvStore.controlButtonsUiState.isSaved;
@@ -671,6 +666,10 @@ export function useCarThingSpotifyIntegration(
           }
         }
       };
+      npvStore.controlButtonsUiState.handleAddToSavedEpisodesClick =
+        npvStore.controlButtonsUiState.handleLikeClick;
+      npvStore.controlButtonsUiState.handleRemoveFromSavedEpisodesClick =
+        npvStore.controlButtonsUiState.handleUnlikeClick;
     });
 
     if (carThingStores.volumeStore) {
@@ -743,6 +742,7 @@ export function useCarThingSpotifyIntegration(
     }
 
     npvStore.npvController.next = () => {
+      previousSkip.current = undefined;
       npvStore.playingInfoUiState.swipeHandler.setSwipeDirection("LEFT");
       if (carThingStores.playerStore.isOtherMediaPlaying) {
         phoneMediaNext?.();
@@ -752,12 +752,15 @@ export function useCarThingSpotifyIntegration(
     };
 
     npvStore.npvController.previous = () => {
-      npvStore.playingInfoUiState.swipeHandler.setSwipeDirection("RIGHT");
-      if (carThingStores.playerStore.isOtherMediaPlaying) {
-        phoneMediaPrevious?.();
-      } else {
-        skipToPrevious?.();
-      }
+      const request = carThingStores.playerStore.isOtherMediaPlaying
+        ? phoneMediaPrevious?.()
+        : skipToPrevious?.();
+      previousSkip.current = request;
+      request?.then((succeeded) => {
+        if (!succeeded && previousSkip.current === request) {
+          previousSkip.current = undefined;
+        }
+      });
     };
 
     window.carThingSkipNext = () => npvStore.npvController.next();

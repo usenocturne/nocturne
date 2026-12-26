@@ -63,12 +63,21 @@ impl Default for BrightnessConfig {
 }
 
 pub async fn get_brightness_config() -> Result<BrightnessConfig> {
-    if !Path::new(BRIGHTNESS_SAVE_PATH).exists() {
-        return Ok(BrightnessConfig::default());
-    }
+    read_config(Path::new(BRIGHTNESS_SAVE_PATH)).await
+}
 
-    let data = fs::read_to_string(BRIGHTNESS_SAVE_PATH).await?;
-    let mut config: BrightnessConfig = serde_json::from_str(&data)?;
+async fn read_config(path: &Path) -> Result<BrightnessConfig> {
+    let data = match fs::read(path).await {
+        Ok(data) => data,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(BrightnessConfig::default())
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let mut config: BrightnessConfig = serde_json::from_slice(&data).unwrap_or_else(|error| {
+        warn!(%error, "Invalid brightness config, using defaults");
+        BrightnessConfig::default()
+    });
     config.brightness = clamp_brightness(config.brightness);
     Ok(config)
 }
@@ -180,7 +189,12 @@ async fn save_config(config: &BrightnessConfig) {
             return;
         }
     };
-    if let Err(e) = fs::write(BRIGHTNESS_SAVE_PATH, data).await {
+    let temporary = Path::new(BRIGHTNESS_SAVE_PATH).with_extension("json.tmp");
+    if let Err(e) = fs::write(&temporary, data).await {
+        warn!("Failed to write brightness config: {}", e);
+        return;
+    }
+    if let Err(e) = fs::rename(temporary, BRIGHTNESS_SAVE_PATH).await {
         warn!("Failed to save brightness config: {}", e);
     }
 }
@@ -566,10 +580,7 @@ pub async fn set_auto_brightness(enabled: bool) -> Result<()> {
 pub async fn init_brightness() -> Result<()> {
     let _ = discover_ambient_light_path().await;
 
-    let config = match get_brightness_config().await {
-        Ok(c) => c,
-        Err(_) => return Ok(()),
-    };
+    let config = get_brightness_config().await?;
 
     if config.auto {
         set_auto_brightness(true).await
@@ -689,6 +700,18 @@ pub fn start_ambient_light_task(websocket_server: Arc<WebSocketServer>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn invalid_brightness_config_defaults_to_auto() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("brightness.json");
+        for contents in ["", r#"{"auto":false,"brightness":"#] {
+            fs::write(&path, contents).await.unwrap();
+            let config = read_config(&path).await.unwrap();
+            assert!(config.auto);
+            assert_eq!(config.brightness, DEFAULT_BRIGHTNESS);
+        }
+    }
 
     #[test]
     fn maps_logical_brightness_to_full_backlight_range() {

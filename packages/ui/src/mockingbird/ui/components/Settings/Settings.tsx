@@ -73,6 +73,8 @@ const Settings = () => {
   const topLayerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
+    let enterTimer: ReturnType<typeof setTimeout> | undefined;
+    let exitTimer: ReturnType<typeof setTimeout> | undefined;
     const disposer = reaction(
       () => settingsStore.viewStack.length,
       (newLen) => {
@@ -80,7 +82,11 @@ const Settings = () => {
         if (newLen > prevLen) {
           const newView = settingsStore.viewStack[newLen - 1];
           setEnteringViewId(newView.id);
-          setTimeout(() => setEnteringViewId(null), transitionDurationMs);
+          clearTimeout(enterTimer);
+          enterTimer = setTimeout(
+            () => setEnteringViewId(null),
+            transitionDurationMs,
+          );
         } else if (newLen < prevLen && topLayerRef.current) {
           const el = topLayerRef.current;
           const snapshot = el.innerHTML;
@@ -88,7 +94,8 @@ const Settings = () => {
           const animType = el.dataset.animtype;
           setExitAnimType(animType === "fade" ? "fade" : "slide");
           setExitingSnapshot(snapshot);
-          setTimeout(() => {
+          clearTimeout(exitTimer);
+          exitTimer = setTimeout(() => {
             setExitingSnapshot(null);
             setExitAnimType(null);
           }, transitionDurationMs);
@@ -96,7 +103,11 @@ const Settings = () => {
         prevLenRef.current = newLen;
       },
     );
-    return disposer;
+    return () => {
+      disposer();
+      clearTimeout(enterTimer);
+      clearTimeout(exitTimer);
+    };
   }, [settingsStore]);
 
   const currentView = viewStack[viewStack.length - 1];

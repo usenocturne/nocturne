@@ -161,6 +161,71 @@ describe("automatic install retry", () => {
     requiresReflash: false,
   };
 
+  test("a rejected install target is no longer available to announce or retry", () => {
+    const checked = reduceOtaCheckResult(
+      INITIAL_OTA_STATE,
+      { ...available, available: true },
+      "stable",
+    );
+    const error = {
+      code: "unknownUpdate",
+      msg: "The available update changed.",
+    };
+    const rejected = reduceOtaLifecycleEvent(
+      { ...checked, isInstallPending: true },
+      "ota.error",
+      error,
+    );
+    expect(rejected.error).toEqual(error);
+    expect(rejected.isInstallPending).toBe(false);
+    expect(rejected.available).toBeNull();
+    expect(rejected.lastCheckResult).toBeNull();
+    expect(canDiscoverUpdate(rejected)).toBe(true);
+  });
+
+  test("a write failure after begin can retry the checked release without rediscovery", () => {
+    const checked = reduceOtaCheckResult(
+      INITIAL_OTA_STATE,
+      { ...available, available: true },
+      "stable",
+    );
+    const active = reduceOtaLifecycleEvent(
+      { ...checked, isInstallPending: true },
+      "ota.begin",
+      { updateId: "a", kind: "image" },
+    );
+    const failed = reduceOtaLifecycleEvent(active, "ota.error", {
+      code: "writeFailed",
+    });
+    expect(failed.available).toEqual(available);
+    expect(shouldStartAutomaticInstall(true, failed.available, true)).toBe(
+      false,
+    );
+    expect(shouldStartAutomaticInstall(true, failed.available, false)).toBe(
+      true,
+    );
+    expect(
+      reduceOtaLifecycleEvent(active, "ota.complete", { updateId: "a" })
+        .available,
+    ).toBeNull();
+  });
+
+  test("does not retry a stale check after a different transfer begins", () => {
+    for (const target of [
+      { kind: "image", version: "5.0.0" },
+      { kind: "bandaid", version: available.version },
+    ]) {
+      const active = reduceOtaLifecycleEvent(
+        { ...INITIAL_OTA_STATE, available },
+        "ota.begin",
+        { updateId: "b", ...target },
+      );
+      expect(
+        reduceOtaLifecycleEvent(active, "ota.error", {}).available,
+      ).toBeNull();
+    }
+  });
+
   test("keeps repeated terminal errors and check results behind one retry gate", () => {
     let state = reduceOtaCheckResult(
       INITIAL_OTA_STATE,

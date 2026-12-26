@@ -201,6 +201,7 @@ object SpotifyMeTracksRemoveResponse
 data class SpotifyMeTracksRequest(
   @SerialName("limit") val limit: UInt? = null,
   @SerialName("offset") val offset: UInt? = null,
+  @SerialName("mockingbird") val mockingbird: Boolean? = null,
 )
 
 @Serializable

@@ -228,9 +228,22 @@ impl<M: MfiAccess> Iap2Session<M> {
 
         loop {
             while let Some(frame) = CsmCodec.decode(&mut control_buf)? {
-                if let Some(reason) = self.handle_csm(frame).await? {
-                    self.disconnect_link().await;
-                    emit(&self.session_events_tx, reason).await;
+                let msg_id = frame.msg_id;
+                match self.handle_csm(frame).await {
+                    Ok(Some(reason)) => {
+                        self.disconnect_link().await;
+                        emit(&self.session_events_tx, reason).await;
+                    }
+                    Ok(None) => {}
+                    Err(Error::CsmDecode(error))
+                        if NowPlayingFlow::handles(msg_id)
+                            || TelephonyFlow::handles(msg_id)
+                            || DeviceFlow::handles(msg_id) =>
+                    {
+                        tracing::warn!(msg_id, %error, "iap2 session: skipping invalid update");
+                        continue;
+                    }
+                    Err(error) => return Err(error),
                 }
                 if self.ident.is_accepted() {
                     self.now_playing

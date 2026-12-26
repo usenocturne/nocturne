@@ -16,7 +16,13 @@ The main UI keeps the heart visible for Spotify local files and phone media. Moc
 
 ## One phone at a time
 
-Neither the UI reconnect singleton nor the daemon's iAP2 recovery dials a remembered phone while another device has a live session. Only a manual connect or a fresh pairing may do so. The daemon also rejects iAP2 and SPP connections that another paired device opens on its own, so the connected device always wins. A device picked on the Car Thing, or paired within the last two minutes, replaces the connected one. Computers running a connector count as that one device.
+Neither the UI reconnect singleton nor the daemon's iAP2 recovery dials a remembered phone while another device has a live session. Only a manual connect or a fresh pairing may do so. The daemon also rejects iAP2 and SPP connections that another paired device opens on its own, so the connected device always wins. A device picked on the Car Thing or newly paired can replace the connected one. The two-minute pairing exception ends when another device is picked, paired or admitted. Computers running a connector count as that one device.
+
+If only the Bluetooth link remains, the UI targets that phone for recovery. A pending handoff or a BLE device list does not replace the remembered phone. Closing the current External Accessory stream retires its cached app readiness even when Bluetooth stays connected.
+
+The kiosk retires phone permissions when the owning device disconnects or a different device establishes a session. Until the new companion sends `app.ready`, a subscription update cannot grant access. A late clock or call response from the previous session is ignored. If only the app stream ends, the daemon sends a `subscription.updated` event revoking verification and admin access, or replays a surviving companion's own readiness.
+
+Startup bonds and repeated paired snapshots do not renew the two-minute pairing window. Outside an explicit pairing window, SPP ownership pauses reconnect advertising. A Car Thing Disconnect pauses that broadcast until another phone needs it and suppresses inbound sessions, automatic reconnects and notification-only links from that phone until Connect, a new pairing or a daemon restart. For a lost iAP2 session with only its BLE link left, the daemon may cycle that link once after three unsuccessful recovery rounds while no other session is active.
 
 ## AccessorySetupKit pairing
 

@@ -61,8 +61,11 @@ async fn main() -> Result<()> {
 
     let app_manager_tx_for_ota = ws_to_app_tx.clone();
 
+    let (wakeword_pause_tx, wakeword_pause_rx) =
+        mpsc::unbounded_channel::<audio::WakeWordCommand>();
     let websocket_server = Arc::new(http::WebSocketServer::new(
         ws_to_app_tx,
+        wakeword_pause_tx.clone(),
         5000,
         Arc::clone(&image_cache),
     ));
@@ -249,8 +252,6 @@ async fn main() -> Result<()> {
         wind_frame_tx,
         voice_preroll,
     );
-    let (wakeword_pause_tx, wakeword_pause_rx) =
-        mpsc::unbounded_channel::<audio::WakeWordCommand>();
     tokio::spawn(async move {
         if let Err(err) = wakeword_detector.run(wakeword_pause_rx).await {
             error!("Wake word detector error: {}", err);
@@ -293,9 +294,9 @@ async fn main() -> Result<()> {
                         ref keyword,
                         confidence,
                     } => {
-                        if !ws_for_wakeword.has_ready_app_session().await {
+                        if !ws_for_wakeword.has_voice_session().await {
                             warn!(
-                                "Ignoring wake word '{}' because no companion app session is ready",
+                                "Ignoring wake word '{}' because the active session does not support voice",
                                 keyword
                             );
                             let _ = wakeword_pause_for_handler

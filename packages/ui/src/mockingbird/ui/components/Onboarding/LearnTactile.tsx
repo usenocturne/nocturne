@@ -121,7 +121,10 @@ const LearnTactile = () => {
 
           await delayedAction(() => {}, transitionDurationMs);
           runInAction(() => {
-            if (onboardingStore.isOnboardingOngoing) {
+            if (
+              onboardingStore.isOnboardingOngoing &&
+              onboardingStore.dialPressCounter === 1
+            ) {
               onboardingStore.setDialTurnEnabled(true);
               startNoInteractionTimer();
             }

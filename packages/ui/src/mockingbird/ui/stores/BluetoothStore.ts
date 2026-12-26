@@ -4,6 +4,7 @@ import type { InterappActions, MiddlewareActions } from "./StoreContracts";
 import { makeAutoObservable, runInAction } from "mobx";
 import {
   acquireBluetoothDiscovery,
+  disconnectBluetoothDevice,
   releaseBluetoothDiscovery,
   sendNocturneWsRequest,
 } from "../../../hooks/useNocturned";
@@ -43,12 +44,6 @@ class BluetoothStore {
         const connected = list.find((d) => d.connected);
         this.currentDevice = connected || null;
 
-        if (connected?.address) {
-          localStorage.setItem(
-            "lastConnectedBluetoothDevice",
-            connected.address,
-          );
-        }
         this.rootStore.presetsDataStore?.setActiveDeviceId(
           connected?.address ||
             localStorage.getItem("lastConnectedBluetoothDevice"),
@@ -89,14 +84,7 @@ class BluetoothStore {
 
   async disconnectDevice(address: string) {
     try {
-      /** @type {import("@schema/bluetooth").BluetoothDeviceDisconnectRequest} */
-      const request = { address };
-      await sendNocturneWsRequest("bluetooth.device.disconnect", request, {
-        timeoutMs: 10000,
-      });
-      if (localStorage.getItem("lastConnectedBluetoothDevice") === address) {
-        localStorage.removeItem("lastConnectedBluetoothDevice");
-      }
+      await disconnectBluetoothDevice(address);
       await this.triggerBTDeviceList();
       return true;
     } catch (e) {

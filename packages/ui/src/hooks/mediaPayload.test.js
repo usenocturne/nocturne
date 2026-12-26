@@ -96,6 +96,32 @@ describe("media response boundaries", () => {
       }),
     ).toHaveLength(1);
   });
+  test("Dealer and device lists agree on mute and unavailable Connect levels", () => {
+    const adjustable = { capabilities: { volume_steps: 64 } };
+    for (const [desktop, expected] of [
+      [adjustable, 0],
+      [{ volume: 0 }, 0],
+      [{ volume: 6553 }, 10],
+      [{ volume: 32768 }, 50],
+      [{ volume: 65535 }, 100],
+      [{ capabilities: { volume_steps: 0 } }, null],
+      [{}, null],
+      [{ ...adjustable, volume: null }, null],
+      [{ ...adjustable, volume: "0" }, null],
+      [{ volume: -1 }, null],
+      [{ volume: 65536 }, null],
+    ]) {
+      const cluster = { devices: { desktop }, active_device_id: "desktop" };
+      const [device] = normalizeSpotifyDevices(cluster);
+      const dealer = normalizeDealerCluster({ payloads: [{ cluster }] });
+      expect(device.volume_percent).toBe(expected);
+      expect(dealer.devices.desktop.volume_percent).toBe(expected);
+    }
+    expect(
+      normalizeSpotifyDevices({ devices: [{ id: "a", volume_percent: 12 }] })[0]
+        .volume_percent,
+    ).toBe(12);
+  });
   test("accepts numeric lyric timestamps without retaining malformed lines", () => {
     expect(
       normalizeLyricLines([

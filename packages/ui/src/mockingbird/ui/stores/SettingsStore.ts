@@ -100,6 +100,7 @@ class SettingsStore {
   declare interappActions: InterappActions;
   declare middlewareActions: MiddlewareActions;
   factoryResetConfirmationIsActive = true;
+  aboutInfoFailed = false;
   aboutInfo: {
     serialNumber?: string;
     version?: string;
@@ -589,6 +590,9 @@ class SettingsStore {
 
   gotoView(view: SettingsMenuItem) {
     if (view.type === "parent") {
+      if (view.id === MainMenuItemId.ABOUT && this.aboutInfoFailed) {
+        this.fetchAboutInfo();
+      }
       this.viewStack.push(view);
     }
   }
@@ -885,6 +889,7 @@ class SettingsStore {
   }
 
   async fetchAboutInfo() {
+    this.aboutInfoFailed = false;
     try {
       /** @type {import("@schema/device").DeviceInfoRequest} */
       const request = {};
@@ -896,6 +901,7 @@ class SettingsStore {
       });
     } catch (e) {
       runInAction(() => {
+        this.aboutInfoFailed = true;
         this.aboutInfo = {
           device: "Unknown",
           version: "Unknown",

@@ -447,18 +447,22 @@ public struct SpotifyMeTracksRemoveResponse: Codable, Sendable {
 public struct SpotifyMeTracksRequest: Codable, Sendable {
   public let limit: UInt32?
   public let offset: UInt32?
+  public let mockingbird: Bool?
 
   public init(
     limit: UInt32?,
-    offset: UInt32?
+    offset: UInt32?,
+    mockingbird: Bool?
   ) {
     self.limit = limit
     self.offset = offset
+    self.mockingbird = mockingbird
   }
 
   private enum CodingKeys: String, CodingKey {
     case limit = "limit"
     case offset = "offset"
+    case mockingbird = "mockingbird"
   }
 }
 

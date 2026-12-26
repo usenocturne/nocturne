@@ -17,6 +17,7 @@ import {
   isConnectorPlatform,
   sendNocturneWsRequest,
   subscribeAppReadyState,
+  subscribeAppSubscribedState,
 } from "../../../hooks/useNocturned";
 import { DEFAULT_TIMEOUT_TO_NPV } from "./ViewStore";
 import {
@@ -188,11 +189,13 @@ class VoiceStore {
   state = getInitialVoiceSessionState();
   micLevelMovingAverage = 0;
   isMicMuted = localStorage.getItem("mockingbird_mic_muted") === "true";
-  isMicLocked = false;
+  _isConnector = false;
+  _isUnsubscribed = false;
   microphoneLevelsSlidingWindow: number[] = [];
   currentSessionId: string | null = null;
   _wsCleanup: (() => void) | null = null;
   _appReadyCleanup: (() => void) | null = null;
+  _appSubscribedCleanup: (() => void) | null = null;
   _captureTimeoutId: ReturnType<typeof setTimeout> | null = null;
   _aiTimeoutId: ReturnType<typeof setTimeout> | null = null;
   _closeTimeoutId: ReturnType<typeof setTimeout> | null = null;
@@ -219,6 +222,7 @@ class VoiceStore {
       rootStore: false,
       _wsCleanup: false,
       _appReadyCleanup: false,
+      _appSubscribedCleanup: false,
       _captureTimeoutId: false,
       _aiTimeoutId: false,
       _closeTimeoutId: false,
@@ -262,9 +266,18 @@ class VoiceStore {
 
     this._appReadyCleanup = subscribeAppReadyState(
       action(({ platform }) => {
-        this.isMicLocked = isConnectorPlatform(platform);
+        this._isConnector = isConnectorPlatform(platform);
       }),
     );
+    this._appSubscribedCleanup = subscribeAppSubscribedState(
+      action(({ subscribed }) => {
+        this._isUnsubscribed = subscribed === false;
+      }),
+    );
+  }
+
+  get isMicLocked() {
+    return this._isConnector || this._isUnsubscribed;
   }
 
   get listening() {
@@ -513,17 +526,10 @@ class VoiceStore {
 
   retry = action(() => {
     this._rejectCurrentSession();
+    this._pendingSessionRejection = false;
     this.rootStore.shelfStore.clearVoiceItems();
     this._resetVoiceTurnTracking();
-    this._clearVoiceResultTimers();
-    this._terminalAutoCloseActive = false;
-    this.state.error = null;
-    this.state.friendlyError = "";
-    this.state.asr.transcript = "";
-    this.state.asr.isFinal = false;
-    this._clearCaptureTimeout();
-    this._clearAITimeout();
-    this._clearCloseTimeout();
+    this.resetVoiceSessionState();
     this._startCaptureTimeout();
     sendNocturneWsRequest("audio.record.start", AUDIO_RECORD_START_REQUEST);
   });
@@ -543,12 +549,7 @@ class VoiceStore {
     this._clearAITimeout();
     this._clearCloseTimeout();
     this._stopSyntheticMicLevel();
-    setTimeout(
-      action(() => {
-        this.resetVoiceSessionState();
-      }),
-      OVERLAY_TRANSITION_DURATION_MS,
-    );
+    this._scheduleOverlayReset();
   });
 
   toggleMic = action(() => {
@@ -742,14 +743,16 @@ class VoiceStore {
     this._closeTimeoutId = setTimeout(
       action(() => {
         this.rootStore.overlayController.hideVoice();
-        setTimeout(
-          action(() => {
-            this.resetVoiceSessionState();
-          }),
-          OVERLAY_TRANSITION_DURATION_MS,
-        );
+        this._scheduleOverlayReset();
       }),
       delayMs,
+    );
+  }
+
+  _scheduleOverlayReset() {
+    this._closeTimeoutId = setTimeout(
+      this.resetVoiceSessionState,
+      OVERLAY_TRANSITION_DURATION_MS,
     );
   }
 
@@ -779,6 +782,10 @@ class VoiceStore {
   }
 
   dispose() {
+    this._appReadyCleanup?.();
+    this._appReadyCleanup = null;
+    this._appSubscribedCleanup?.();
+    this._appSubscribedCleanup = null;
     if (this._wsCleanup) {
       this._wsCleanup();
       this._wsCleanup = null;

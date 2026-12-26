@@ -1,7 +1,12 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { useSettings } from "../contexts/SettingsContext";
 import { getErrorMessage } from "../utils/helpers";
-import type { BluetoothDevice, PairingRequest, WsMessage } from "../types";
+import type {
+  AppSubscribedState as SubscribedState,
+  BluetoothDevice,
+  PairingRequest,
+  WsMessage,
+} from "../types";
 
 type Listener<T> = (state: T) => void;
 type AppReadyState = {
@@ -9,12 +14,9 @@ type AppReadyState = {
   platform: string | null;
   generation: number;
 };
-type SubscribedState = {
-  subscribed: boolean;
-  status: string | null;
-  hasLifetime: boolean;
-  isAdmin: boolean;
-  entitlementsVerified: boolean;
+export type AppSession = {
+  readonly device: string | null;
+  readonly platform: string | null;
 };
 
 const DEVICE_TIME_SYNC_RETRY_DELAY_MS = 1000;
@@ -394,11 +396,15 @@ let appReady = false;
 let appReadyPlatform: string | null = null; // ios, android, web, or macos
 let appReadyGeneration = 0;
 const appReadySubscribers = new Set<Listener<AppReadyState>>();
-let appSubscribed = true;
-let appSubscriptionStatus: string | null = null;
-let appHasLifetime = true;
-let appIsAdmin = false;
-let appEntitlementsVerified = false;
+let appSession: AppSession | null = null;
+const NO_COMPANION_ENTITLEMENTS: SubscribedState = {
+  subscribed: null,
+  status: null,
+  hasLifetime: false,
+  isAdmin: false,
+  entitlementsVerified: false,
+};
+let appEntitlements = NO_COMPANION_ENTITLEMENTS;
 const appSubscribedSubscribers = new Set<Listener<SubscribedState>>();
 let spotifyAuthenticated = false;
 const spotifyAuthSubscribers = new Set<Listener<boolean>>();
@@ -413,8 +419,6 @@ let wsReconnectInProgress = false;
 const WS_RECONNECT_BASE_INTERVAL = 1000;
 const WS_RECONNECT_MAX_INTERVAL = 30000;
 
-let isDevicesFetching = false;
-let pendingDevicesFetchPromise: Promise<BluetoothDevice[]> | null = null;
 let pendingDevicesListWsPromise: Promise<BluetoothDevicesListResponse> | null =
   null;
 let lastDevicesListCache: {
@@ -431,7 +435,7 @@ let bluetoothConnectionState: BluetoothConnectionSnapshot = {
 };
 
 let reconnectionExhausted = false;
-let manualDisconnectInProgress = false;
+const manualDisconnects = new Set<string>();
 
 const bluetoothConnectionSubscribers = new Set<
   Listener<BluetoothConnectionSnapshot>
@@ -474,7 +478,7 @@ const rememberDevicePlatform = (address: string, platform: string) => {
 const getRememberedDevicePlatform = (address: string) =>
   localStorage.getItem(devicePlatformStorageKey(address));
 
-const activeAddressForPlatform = (platform: string) => {
+const activeAddressForPlatform = (platform: string | null) => {
   const expectedConnectionType =
     platform === "ios" ? "iap2" : platform === "android" ? "spp" : null;
   const candidates = [...btActiveSessions].filter(
@@ -597,7 +601,10 @@ const buildBtReconnectCycle = (
   devices: BluetoothDevice[],
   lastDeviceAddress: string | null,
 ) => {
-  const addresses = getReconnectableDeviceAddresses(devices);
+  const linked = devices.filter((device) => device.connected);
+  const addresses = getReconnectableDeviceAddresses(
+    linked.length > 0 ? linked : devices,
+  );
   const signatureAddresses = [...addresses].sort();
   const lastDeviceIsReconnectable =
     !!lastDeviceAddress && addresses.includes(lastDeviceAddress);
@@ -749,24 +756,13 @@ export const subscribeAppReadyState = (listener: Listener<AppReadyState>) => {
   };
 };
 
-export const getAppSubscribedState = () => ({
-  subscribed: appSubscribed,
-  status: appSubscriptionStatus,
-  hasLifetime: appHasLifetime,
-  isAdmin: appIsAdmin,
-  entitlementsVerified: appEntitlementsVerified,
-});
+export const getAppSubscribedState = () => ({ ...appEntitlements });
 
-const emitAppSubscribedState = () => {
+const setAppEntitlements = (state: SubscribedState) => {
+  appEntitlements = state;
   appSubscribedSubscribers.forEach((listener) => {
     try {
-      listener({
-        subscribed: appSubscribed,
-        status: appSubscriptionStatus,
-        hasLifetime: appHasLifetime,
-        isAdmin: appIsAdmin,
-        entitlementsVerified: appEntitlementsVerified,
-      });
+      listener(getAppSubscribedState());
     } catch (err) {
       console.error("App subscribed listener error:", err);
     }
@@ -781,18 +777,32 @@ export const subscribeAppSubscribedState = (
   }
 
   appSubscribedSubscribers.add(listener);
-  listener({
-    subscribed: appSubscribed,
-    status: appSubscriptionStatus,
-    hasLifetime: appHasLifetime,
-    isAdmin: appIsAdmin,
-    entitlementsVerified: appEntitlementsVerified,
-  });
+  listener(getAppSubscribedState());
 
   return () => {
     appSubscribedSubscribers.delete(listener);
   };
 };
+
+const clearAppSession = (device?: string) => {
+  if (
+    !appSession ||
+    (device && appSession.device && appSession.device !== device)
+  )
+    return;
+  appSession = null;
+  lastAppReadyAt = 0;
+  appReady = false;
+  appReadyPlatform = null;
+  setAppEntitlements(NO_COMPANION_ENTITLEMENTS);
+  emitAppReadyState();
+  setPhoneNetworkStatus("unknown");
+};
+
+export const getPhoneSession = () =>
+  appSession?.platform === "ios" || appSession?.platform === "android"
+    ? appSession
+    : null;
 
 export const getSpotifyAuthState = () => spotifyAuthenticated;
 
@@ -924,6 +934,7 @@ const cleanupWsReconnection = () => {
 
 export const cleanupGlobalWebSocket = () => {
   cleanupWsReconnection();
+  clearAppSession();
   clearBtReconnectWatchdog();
   clearBtReconnectSettle();
   resetBtReconnectCycle();
@@ -1131,20 +1142,12 @@ const setupGlobalWebSocket = async () => {
     };
 
     socket.onclose = (event) => {
+      if (globalWsRef && globalWsRef !== socket) return;
       console.log("Disconnected from WebSocket");
       bluetoothDiscoveryCoordinator.disconnected();
 
-      appReady = false;
-      appReadyPlatform = null;
-      emitAppReadyState();
+      clearAppSession();
       setPhoneNetworkStatus("unknown");
-
-      appSubscribed = true;
-      appSubscriptionStatus = null;
-      appHasLifetime = true;
-      appIsAdmin = false;
-      appEntitlementsVerified = false;
-      emitAppSubscribedState();
 
       spotifyAuthenticated = false;
       emitSpotifyAuthState();
@@ -1166,6 +1169,7 @@ const setupGlobalWebSocket = async () => {
     };
 
     socket.onmessage = (event) => {
+      if (socket !== globalWsRef) return;
       try {
         const data = JSON.parse(event.data);
 
@@ -1173,6 +1177,18 @@ const setupGlobalWebSocket = async () => {
           /** @type {AppReadyEvent | undefined} */
           const readyData = data.data;
           const pendingPlatform = readyData?.platform || null;
+          const session = {
+            platform: pendingPlatform,
+            device: activeAddressForPlatform(pendingPlatform),
+          };
+          if (
+            appSession &&
+            (appSession.device !== session.device ||
+              appSession.platform !== pendingPlatform)
+          ) {
+            clearAppSession();
+          }
+          appSession = session;
 
           setPhoneNetworkStatus("unknown");
 
@@ -1195,21 +1211,19 @@ const setupGlobalWebSocket = async () => {
             readyData?.spotifySkipped,
             readyData?.spotify_skipped,
           );
-          const entitlementState = normalizeAppEntitlementState(readyData);
-          appSubscribed = entitlementState.subscribed;
-          appSubscriptionStatus = entitlementState.status;
-          appHasLifetime = entitlementState.hasLifetime;
-          appIsAdmin = entitlementState.isAdmin;
-          appEntitlementsVerified = entitlementState.entitlementsVerified;
-          emitAppSubscribedState();
+          setAppEntitlements(normalizeAppEntitlementState(readyData));
 
           if (pendingSpotifySkipped) {
             spotifySkipped = true;
             emitSpotifySkippedState();
           }
 
+          const isCurrent = () =>
+            globalWsRef === socket &&
+            socket.readyState === WebSocket.OPEN &&
+            session === appSession;
           const syncDeviceTime = async () => {
-            while (true) {
+            while (isCurrent()) {
               try {
                 /** @type {import("@schema/device").DeviceTimeGetRequest} */
                 const request = {};
@@ -1218,6 +1232,7 @@ const setupGlobalWebSocket = async () => {
                 });
                 break;
               } catch (err) {
+                if (!isCurrent()) return;
                 console.error("Failed to sync device time, retrying...", err);
                 await new Promise((resolve) =>
                   setTimeout(resolve, DEVICE_TIME_SYNC_RETRY_DELAY_MS),
@@ -1225,6 +1240,7 @@ const setupGlobalWebSocket = async () => {
               }
             }
 
+            if (!isCurrent()) return;
             rememberActiveDevicePlatform(pendingPlatform);
             appReady = true;
             appReadyPlatform = pendingPlatform;
@@ -1238,20 +1254,14 @@ const setupGlobalWebSocket = async () => {
         if (
           data &&
           data.type === "event" &&
-          data.topic === "subscription.updated"
+          data.topic === "subscription.updated" &&
+          appSession
         ) {
           /** @type {SubscriptionUpdatedEvent} */
           const updateData = data.data || {};
-          const entitlementState = mergeAppEntitlementUpdate(
-            getAppSubscribedState(),
-            updateData,
+          setAppEntitlements(
+            mergeAppEntitlementUpdate(appEntitlements, updateData),
           );
-          appSubscribed = entitlementState.subscribed;
-          appSubscriptionStatus = entitlementState.status;
-          appHasLifetime = entitlementState.hasLifetime;
-          appIsAdmin = entitlementState.isAdmin;
-          appEntitlementsVerified = entitlementState.entitlementsVerified;
-          emitAppSubscribedState();
         }
 
         if (
@@ -1540,6 +1550,33 @@ export const stopBtReconnect = () => {
   emitBtReconnectState();
 };
 
+const forgetReconnectTarget = (address: string) => {
+  if (localStorage.getItem("lastConnectedBluetoothDevice") !== address) return;
+  localStorage.removeItem("lastConnectedBluetoothDevice");
+  stopBtReconnect();
+  adoptLiveBtSession();
+};
+
+export const disconnectBluetoothDevice = async (address: string) => {
+  manualDisconnects.add(address);
+  clearAppSession(address);
+  stopBtReconnect();
+  try {
+    const response = await sendWsRequest(
+      "bluetooth.device.disconnect",
+      { address },
+      { timeoutMs: 10000 },
+    );
+    if (response?.status !== "disconnected") {
+      throw new Error("Failed to disconnect device");
+    }
+  } finally {
+    btActiveSessions.delete(address);
+    forgetReconnectTarget(address);
+    manualDisconnects.delete(address);
+  }
+};
+
 const scheduleBtReconnectRetry = () => {
   btReconnectInProgress = false;
   btReconnectPending = !btReconnectCancelled;
@@ -1663,7 +1700,7 @@ const startBtReconnectWatchdog = () => {
       btReconnectInProgress ||
       btReconnectTimer ||
       btReconnectSettleDevice ||
-      manualDisconnectInProgress
+      manualDisconnects.size > 0
     ) {
       return;
     }
@@ -1678,7 +1715,7 @@ const startBtReconnectWatchdog = () => {
 };
 
 export async function attemptBtReconnect() {
-  if (btReconnectInProgress || btReconnectTimer) {
+  if (manualDisconnects.size > 0 || btReconnectInProgress || btReconnectTimer) {
     return;
   }
 
@@ -1747,11 +1784,7 @@ export async function attemptBtReconnect() {
       return;
     }
 
-    const isAlreadyConnected = devices.some(
-      (device) => device.address === deviceAddress && device.connected,
-    );
-
-    if (isAlreadyConnected && hasLiveBtSessionEvidence(deviceAddress)) {
+    if (hasLiveBtSessionEvidence(deviceAddress)) {
       const connType = btConnectionTypeByDevice.get(deviceAddress);
       if (connType === "iap2") {
         completeBtReconnectSuccess();
@@ -1806,7 +1839,6 @@ export async function attemptBtReconnect() {
       }
 
       if (isConnectResponsePending(data)) {
-        localStorage.setItem("lastConnectedBluetoothDevice", deviceAddress);
         beginBtReconnectSettle(deviceAddress);
         return;
       }
@@ -1839,6 +1871,7 @@ const handleBluetoothSingletonMessage = (data: WsMessage) => {
     /** @type {import("@schema/bluetooth").BluetoothDeviceEvent} */
     const ev = asUnknownRecord(data.data) || {};
     if (ev.event === "disconnected" && typeof ev.device === "string") {
+      clearAppSession(ev.device);
       btActiveSessions.delete(ev.device);
       if (ev.device === localStorage.getItem("lastConnectedBluetoothDevice")) {
         lastBtSessionClosedAt = Date.now();
@@ -1854,6 +1887,7 @@ const handleBluetoothSingletonMessage = (data: WsMessage) => {
 
   if (typeof ev.device !== "string") return;
   if (ev.event === "connection_established") {
+    if (appSession && appSession.device !== ev.device) clearAppSession();
     const connType =
       typeof ev.connection_type === "string" ? ev.connection_type : "unknown";
     btConnectionTypeByDevice.set(ev.device, connType);
@@ -1864,12 +1898,14 @@ const handleBluetoothSingletonMessage = (data: WsMessage) => {
       appLaunchRequested = false;
     }
     btActiveSessions.add(ev.device);
+    localStorage.setItem("lastConnectedBluetoothDevice", ev.device);
     if (connType === "iap2") {
       completeBtReconnectSuccess();
     } else {
       beginBtReconnectSettle(ev.device);
     }
   } else if (ev.event === "connection_closed") {
+    clearAppSession(ev.device);
     btActiveSessions.delete(ev.device);
     lastBtSessionClosedAt = Date.now();
     const lastDeviceAddress = localStorage.getItem(
@@ -1878,8 +1914,8 @@ const handleBluetoothSingletonMessage = (data: WsMessage) => {
     if (!lastDeviceAddress || ev.device !== lastDeviceAddress) {
       return;
     }
-    if (manualDisconnectInProgress) {
-      manualDisconnectInProgress = false;
+    if (ev.initiated_by === "user" || manualDisconnects.has(ev.device)) {
+      forgetReconnectTarget(ev.device);
       return;
     }
     lastBtLinkDownAt = Date.now();
@@ -2526,9 +2562,9 @@ export const useBluetooth = () => {
     null,
   );
   const pairingRevision = useRef(0);
-  const [connectedDevices, setConnectedDevices] = useState<BluetoothDevice[]>(
-    [],
-  );
+  const [connectedDevices, setConnectedDevices] = useState<
+    BluetoothDevice[] | null
+  >(null);
   const [activeSessionDevices, setActiveSessionDevices] = useState<
     BluetoothDevice[]
   >([]);
@@ -2555,7 +2591,8 @@ export const useBluetooth = () => {
   const retryDeviceAddressRef = useRef<string | null>(null);
 
   useEffect(() => {
-    updateBluetoothConnectionState(connectedDevices);
+    if (connectedDevices !== null)
+      updateBluetoothConnectionState(connectedDevices);
   }, [connectedDevices]);
 
   useEffect(() => {
@@ -2601,54 +2638,31 @@ export const useBluetooth = () => {
   }, [stopNetworkPolling, stopRetrying]);
 
   const fetchDevices = useCallback(async (force = false) => {
-    if (pendingDevicesFetchPromise) {
-      return pendingDevicesFetchPromise;
-    }
-
-    if (isDevicesFetching && !force) {
-      return [];
-    }
-
     setLoading(true);
+    try {
+      const resp = await requestDevicesListDeduped(force);
+      const list = getDevicesFromListResponse(resp);
+      setDevices(list);
 
-    pendingDevicesFetchPromise = (async () => {
-      try {
-        isDevicesFetching = true;
-        const resp = await requestDevicesListDeduped(force);
-        const list = getDevicesFromListResponse(resp);
-        setDevices(list);
-
-        const connectedList = list.filter((device) => device?.connected);
-        setConnectedDevices(connectedList);
-        if (connectedList.length > 0) {
-          setLastConnectedDevice((prev) => {
-            if (prev && connectedList.some((d) => d.address === prev.address)) {
-              return prev;
-            }
-            const primaryDevice = connectedList[0];
-            if (primaryDevice?.address) {
-              localStorage.setItem(
-                "lastConnectedBluetoothDevice",
-                primaryDevice.address,
-              );
-            }
-            return primaryDevice || prev;
-          });
-        }
-        setHasFetchedInitialDevices(true);
-        return list;
-      } catch (err) {
-        setError(getErrorMessage(err));
-        setHasFetchedInitialDevices(true);
-        return [];
-      } finally {
-        setLoading(false);
-        isDevicesFetching = false;
-        pendingDevicesFetchPromise = null;
+      const connectedList = list.filter((device) => device?.connected);
+      setConnectedDevices(connectedList);
+      if (connectedList.length > 0) {
+        setLastConnectedDevice((prev) => {
+          if (prev && connectedList.some((d) => d.address === prev.address)) {
+            return prev;
+          }
+          return connectedList[0] || prev;
+        });
       }
-    })();
-
-    return pendingDevicesFetchPromise;
+      setHasFetchedInitialDevices(true);
+      return list;
+    } catch (err) {
+      setError(getErrorMessage(err));
+      setHasFetchedInitialDevices(true);
+      return [];
+    } finally {
+      setLoading(false);
+    }
   }, []);
 
   useEffect(() => {
@@ -2718,7 +2732,6 @@ export const useBluetooth = () => {
     async (deviceAddress: string) => {
       try {
         setLoading(true);
-        manualDisconnectInProgress = false;
         stopRetrying();
         retryIsCancelled = true;
         reconnectionExhausted = false;
@@ -2752,7 +2765,6 @@ export const useBluetooth = () => {
     async (deviceAddress: string) => {
       try {
         setLoading(true);
-        manualDisconnectInProgress = false;
         stopRetrying();
         retryIsCancelled = false;
         reconnectionExhausted = false;
@@ -2829,43 +2841,15 @@ export const useBluetooth = () => {
   const disconnectDevice = useCallback(
     async (address: string) => {
       try {
-        manualDisconnectInProgress = true;
-
-        setTimeout(() => {
-          manualDisconnectInProgress = false;
-        }, 3000);
-
         stopNetworkPolling();
         stopRetrying();
-        clearBtReconnectSettle();
         retryIsCancelled = true;
         isNetworkPollingActive = false;
-
-        /** @type {import("@schema/bluetooth").BluetoothDeviceDisconnectRequest} */
-        const request = {
-          address,
-        };
-        const resp = await sendWsRequest(
-          "bluetooth.device.disconnect",
-          request,
-        );
-        if (!resp || resp.status !== "disconnected") {
-          throw new Error("Failed to disconnect device");
-        }
-
-        stopBtReconnect();
-        localStorage.removeItem("lastConnectedBluetoothDevice");
-
-        setTimeout(() => {
-          stopNetworkPolling();
-          stopRetrying();
-        }, 100);
-
+        await disconnectBluetoothDevice(address);
         await fetchDevices(true);
         return true;
       } catch (error) {
         console.error("Error disconnecting:", error);
-        manualDisconnectInProgress = false;
         return false;
       }
     },
@@ -2934,16 +2918,13 @@ export const useBluetooth = () => {
           if (typeof connectionEvent.device !== "string") return;
           if (connectionEvent.event === "connection_established") {
             const address = connectionEvent.device;
-            localStorage.setItem("lastConnectedBluetoothDevice", address);
-
             setIsConnecting(false);
 
             setConnectedDevices((prev) => {
-              const exists = (prev || []).some((d) => d.address === address);
-              if (exists) {
+              if (prev?.some((d) => d.address === address)) {
                 return prev;
               }
-              return [...prev, { address, connected: true }];
+              return [...(prev ?? []), { address, connected: true }];
             });
             setActiveSessionDevices((prev) => {
               const exists = (prev || []).some((d) => d.address === address);
@@ -3095,7 +3076,7 @@ export const useBluetooth = () => {
     error,
     fetchDevices,
     pairingRequest,
-    connectedDevices,
+    connectedDevices: connectedDevices ?? [],
     activeSessionDevices,
     isConnecting,
     lastConnectedDevice,

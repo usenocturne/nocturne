@@ -39,7 +39,6 @@ export class PresetsUiState {
   isShowingPresets = false;
   isAnimatingOut = false;
   presetsTimeout: ReturnType<typeof setTimeout> | null = null;
-  currentlyPlayingContextUri: string | null = null;
 
   constructor(
     presetsDataStore: RootStore["presetsDataStore"],
@@ -105,25 +104,10 @@ export class PresetsUiState {
   }
 
   showNowPlaying(contextUri: string) {
-    if (!this.isPlaying) return false;
+    if (this.playerStore.isOtherMediaPlaying) return false;
 
     const normalizedContextUri =
       normalizeSpotifyContext(contextUri)?.uri || contextUri;
-
-    if (this.currentlyPlayingContextUri) {
-      const normalizedPlayingUri =
-        normalizeSpotifyContext(this.currentlyPlayingContextUri)?.uri ||
-        this.currentlyPlayingContextUri;
-      return normalizedPlayingUri === normalizedContextUri;
-    }
-
-    const rootStore = window.carThingRootStore;
-    const activeContextUri = rootStore?.currentPlayback?.context?.uri;
-    if (activeContextUri) {
-      const normalizedActiveContextUri =
-        normalizeSpotifyContext(activeContextUri)?.uri || activeContextUri;
-      if (normalizedActiveContextUri === normalizedContextUri) return true;
-    }
 
     const normalizedPlayerContextUri =
       normalizeSpotifyContext(this.playerStore.contextUri)?.uri ||
@@ -393,16 +377,12 @@ export class PresetsUiState {
   async playPresetContext(preset: PresetData) {
     const normalizedContext = normalizeSpotifyContext(preset.context_uri);
     const presetUri = normalizedContext?.uri || preset.context_uri;
-    this.currentlyPlayingContextUri = null;
-    this.currentlyPlayingContextUri = presetUri;
-    this.playerStore.setContextUri(presetUri);
 
     const rootStore = window.carThingRootStore;
     const playTrack = rootStore?.spotifyControls?.playTrack;
 
     if (!playTrack) {
       console.error("playTrack not available on spotifyControls");
-      this.currentlyPlayingContextUri = null;
       return;
     }
 
@@ -439,7 +419,6 @@ export class PresetsUiState {
           }
         } catch (e) {
           console.error("Error playing Liked Songs:", e);
-          this.currentlyPlayingContextUri = null;
           return;
         }
       } else if (uri === "spotify:playlist:37i9dQZF1EYkqdzj48dyYq") {
@@ -459,13 +438,13 @@ export class PresetsUiState {
       this.viewStore.showNpv();
     } catch (error) {
       console.error("Error playing preset:", error);
-      this.currentlyPlayingContextUri = null;
     }
   }
 
   showPresets() {
     this.presetsDataStore.syncActiveDeviceFromStorage();
     this.isShowingPresets = true;
+    this.isAnimatingOut = false;
 
     if (this.presetsTimeout) {
       clearTimeout(this.presetsTimeout);
@@ -481,9 +460,10 @@ export class PresetsUiState {
 
   hidePresets() {
     this.isAnimatingOut = true;
-
-    setTimeout(
+    if (this.presetsTimeout) clearTimeout(this.presetsTimeout);
+    this.presetsTimeout = setTimeout(
       action(() => {
+        this.presetsTimeout = null;
         this.isShowingPresets = false;
         this.isAnimatingOut = false;
       }),
@@ -492,6 +472,9 @@ export class PresetsUiState {
   }
 
   reset() {
+    if (this.presetsTimeout) clearTimeout(this.presetsTimeout);
+    this.presetsTimeout = null;
+    this.isAnimatingOut = false;
     this.selectedPresetNumber = 1;
     this.isShowingPresets = false;
     this.tempPreset = null;
@@ -625,6 +608,7 @@ export class PresetsDataStore {
               { timeoutMs: 5000 },
             );
             if (deviceId !== this.activeDeviceId) return;
+            if (this.presets[slotIndex] !== preset) continue;
             if (result?.images?.[0]?.url) {
               this.presets[slotIndex] = {
                 ...preset,

@@ -42,6 +42,17 @@ where
 }
 
 #[test]
+fn legacy_app_ready_accepts_datetime_without_timestamp() {
+    let ready: AppReadyEvent = serde_json::from_value(json!({
+        "datetime": "2026-05-28T20:00:00Z",
+        "platform": "ios"
+    }))
+    .expect("legacy app.ready must decode without a Unix timestamp");
+    assert_eq!(ready.timestamp, None);
+    assert_eq!(ready.datetime.as_deref(), Some("2026-05-28T20:00:00Z"));
+}
+
+#[test]
 fn bt_only_wire_snapshots_round_trip() {
     let raw = include_str!("bt_only.json").trim_end();
     let snapshot: Value = serde_json::from_str(raw).expect("bt_only snapshot JSON must parse");

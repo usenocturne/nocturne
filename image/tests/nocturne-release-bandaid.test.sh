@@ -14,8 +14,21 @@ MINIMUM_IMAGE_VERSION=4.1.0+20260803150000
 EXPORT_ROOT=${TEST_ROOT}/export
 IMAGES_ROOT=${TEST_ROOT}/images
 
-mkdir -p "$TEST_ROOT/bin" "$EXPORT_ROOT/$VERSION/image"
-printf 'preserve image sibling\n' > "$EXPORT_ROOT/$VERSION/image/manifest.json"
+IMAGE_DIR=$EXPORT_ROOT/$VERSION/image
+mkdir -p "$TEST_ROOT/bin" "$IMAGE_DIR/assets"
+printf 'preserve image sibling\n' > "$IMAGE_DIR/assets/image.swu"
+IMAGE_SHA=$(sha256sum "$IMAGE_DIR/assets/image.swu" | awk '{print $1}')
+IMAGE_SIZE=$(wc -c < "$IMAGE_DIR/assets/image.swu")
+cat > "$TEST_ROOT/image.json" << EOF
+{
+  "update_id": "sibling-image",
+  "version": "$VERSION",
+  "channel": "stable",
+  "kind": "image",
+  "assets": [{"name": "image.swu", "size": $IMAGE_SIZE, "sha256": "$IMAGE_SHA"}]
+}
+EOF
+cp "$TEST_ROOT/image.json" "$IMAGE_DIR/manifest.json"
 
 cat > "$TEST_ROOT/bin/just" << 'SH'
 #!/bin/sh
@@ -70,7 +83,8 @@ test -f "$EXPORT_ROOT/$VERSION/bandaid/bandaid.ext4"
 test "$(wc -c < "$EXPORT_ROOT/$VERSION/bandaid/bandaid.ext4" | tr -d ' ')" = 201326592
 test ! -e "$EXPORT_ROOT/$VERSION/bandaid/assets/bandaid.ext4"
 test ! -e "$IMAGES_ROOT"
-grep -q 'preserve image sibling' "$EXPORT_ROOT/$VERSION/image/manifest.json"
+cmp "$TEST_ROOT/image.json" "$IMAGE_DIR/manifest.json"
+test "$(cat "$IMAGE_DIR/assets/image.swu")" = "preserve image sibling"
 
 if NOCTURNE_BUILD_ID=$BUILD_ID \
   NOCTURNE_PUBLISH_STAGE=$EXPORT_ROOT \

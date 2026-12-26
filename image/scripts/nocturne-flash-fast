@@ -21,7 +21,7 @@ fi
 if [ -z "$FILE" ]; then
   case "$PARTLABEL" in
     boot_a | boot_b)
-      FILE="${DEPLOY_DIR}/${IMAGE}-superbird.boot.vfat"
+      FILE="${DEPLOY_DIR}/boot.vfat"
       ;;
     root_a | root_b)
       FILE="${DEPLOY_DIR}/${IMAGE}-superbird.squashfs-lz4"

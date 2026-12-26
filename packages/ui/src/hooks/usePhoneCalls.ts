@@ -11,7 +11,13 @@ import type {
   PhoneCallUpdatedEvent,
   PhoneCallsGetResponse,
 } from "@schema/phone";
-import { addGlobalWsListener, sendNocturneWsRequest } from "./useNocturned";
+import {
+  addGlobalWsListener,
+  getPhoneSession,
+  sendNocturneWsRequest,
+  subscribeAppReadyState,
+  type AppSession,
+} from "./useNocturned";
 import type { UnknownRecord, WsMessage } from "../types";
 
 export type PhoneCall = PhoneCallStartedEvent | PhoneCallUpdatedEvent;
@@ -193,13 +199,18 @@ export function usePhoneCalls() {
   }, [clearSettleTimer, updatePending]);
 
   const requestSnapshot = useCallback(
-    async (device: string) => {
+    async (session: AppSession) => {
+      const device = session.device;
+      if (!device) return;
       const response = await sendNocturneWsRequest<PhoneCallsGetResponse>(
         "phone.calls.get",
         { device },
         { timeoutMs: ACTION_REQUEST_TIMEOUT_MS },
       );
-      const calls = normalizeSnapshot(response);
+      if (session !== getPhoneSession()) return;
+      const calls = normalizeSnapshot(response).filter(
+        (call) => call.device === device,
+      );
       dispatch({ type: "replace", calls });
       const pending = pendingRef.current;
       if (
@@ -223,25 +234,23 @@ export function usePhoneCalls() {
   );
 
   useEffect(() => {
-    const requestCurrentDevice = () => {
-      const device = localStorage.getItem("lastConnectedBluetoothDevice");
-      if (!device) return;
-      requestSnapshot(device).catch(() => {
-        dispatch({ type: "clear" });
-      });
-    };
+    const unsubscribe = subscribeAppReadyState(({ ready }) => {
+      if (ready) return;
+      clearPending();
+      setError(null);
+      dispatch({ type: "clear" });
+    });
 
     const removeListener = addGlobalWsListener("native-phone-calls", {
-      onClose: () => {
-        clearPending();
-        setError(null);
-        dispatch({ type: "clear" });
-      },
       onMessage: (message: WsMessage) => {
         if (message.type !== "event") return;
+        const session = getPhoneSession();
+        if (!session) return;
 
         if (shouldRefreshPhoneCallSnapshot(message)) {
-          requestCurrentDevice();
+          requestSnapshot(session).catch(() => {
+            if (session === getPhoneSession()) dispatch({ type: "clear" });
+          });
           return;
         }
 
@@ -250,7 +259,8 @@ export function usePhoneCalls() {
           message.topic === "phone.call.updated"
         ) {
           const call = normalizePhoneCall(message.data);
-          if (!call) return;
+          if (!call || (session.device && call.device !== session.device))
+            return;
           if (message.topic === "phone.call.started") setError(null);
           dispatch({ type: "upsert", call });
           if (
@@ -278,6 +288,7 @@ export function usePhoneCalls() {
     });
 
     return () => {
+      unsubscribe();
       removeListener();
       clearSettleTimer();
     };

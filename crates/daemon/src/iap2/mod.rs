@@ -122,13 +122,7 @@ impl NowPlayingState {
             has_media = true;
         }
         if let Some(ref artist) = self.artist {
-            let cleaned = artist
-                .replace(" • Video Available", "")
-                .replace("Video Available • ", "")
-                .replace("Video Available", "")
-                .replace(" • Lossless", "")
-                .replace("Lossless • ", "")
-                .replace("Lossless", "");
+            let cleaned = crate::app::artist_without_badges(artist);
             media_json["MediaItemArtist"] = serde_json::json!(cleaned);
             has_media = true;
         }
@@ -609,6 +603,8 @@ async fn run_iap2_connection(
     let daemon_ready_interval = Duration::from_secs(3);
     let mut last_heartbeat = Instant::now();
     let mut last_daemon_ready = Instant::now();
+    let mut maintenance = tokio::time::interval(Duration::from_millis(500));
+    maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut audio_events_closed = false;
     let mut artwork_held = false;
 
@@ -659,6 +655,8 @@ async fn run_iap2_connection(
                                     app_launch_attempts = 0;
                                     last_app_launch_attempt = None;
                                     ea_session_ever_established = true;
+                                    app_ready_received.store(false, Ordering::Release);
+                                    last_daemon_ready = Instant::now();
                                 }
                                 SessionEvent::EaStreamClosed { .. } => {
                                     ea_session_waiting_since = Instant::now();
@@ -681,12 +679,6 @@ async fn run_iap2_connection(
                                 break;
                             }
                             advance_spotify_handoff(&mut spotify_handoff, &now_playing_state, &session_hid_tx).await;
-                            if let Some(active) = active_ea.as_ref() {
-                                if active.local_session_id != 0 && last_daemon_ready.elapsed() >= daemon_ready_interval {
-                                    send_daemon_ready(active.local_session_id, Some(&active.outbound)).await;
-                                    last_daemon_ready = Instant::now();
-                                }
-                            }
                         }
                         None => break,
                     }
@@ -703,7 +695,9 @@ async fn run_iap2_connection(
                     } else if ea_inbound_rx.is_some() {
                         info!("EA stream channel closed");
                         ea_inbound_rx = None;
-                        active_ea = None;
+                        if let Some(active) = active_ea.take() {
+                            app_manager.close_session(active.local_session_id).await;
+                        }
                     }
                 }
 
@@ -764,7 +758,7 @@ async fn run_iap2_connection(
                     }
                 }
 
-                _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                _ = maintenance.tick() => {
                     if spotify_handoff == SpotifyHandoff::Idle
                         && app_ready_received.load(Ordering::Acquire)
                     {
@@ -816,12 +810,26 @@ async fn run_iap2_connection(
     };
 
     broadcast_phone_call_events(&websocket_server, call_tracker.drain("connection_lost")).await;
-    let _ = link_command_tx.try_send(Iap2Command::Disconnect);
-    link_handle.abort();
     session_handle.abort();
-    let _ = tokio::join!(link_handle, session_handle);
+    disconnect_link(&link_command_tx, link_handle).await;
+    let _ = session_handle.await;
     info!(%device_address, "iAP2 connection handler stopped");
     result
+}
+
+async fn disconnect_link<T>(commands: &mpsc::Sender<Iap2Command>, mut link: AbortOnDropHandle<T>) {
+    let shutdown = async {
+        let _ = commands.send(Iap2Command::Disconnect).await;
+        let _ = (&mut link).await;
+    };
+    if tokio::time::timeout(Duration::from_millis(500), shutdown)
+        .await
+        .is_err()
+    {
+        warn!("Timed out waiting for iAP2 link shutdown");
+        link.abort();
+        let _ = link.await;
+    }
 }
 
 async fn handle_session_event(
@@ -891,6 +899,9 @@ async fn handle_session_event(
                     .fail_image_fetches_for_route(&format!("iap2:{device_address}"))
                     .await;
             }
+            if let Some(previous) = active_ea.take() {
+                app_manager.close_session(previous.local_session_id).await;
+            }
             app_manager.create_session(local_session_id, NOCTURNE_EA_PROTOCOL.to_string())?;
             send_daemon_ready(local_session_id, Some(&outbound)).await;
             *active_ea = Some(ActiveEaStream {
@@ -902,11 +913,8 @@ async fn handle_session_event(
         }
         SessionEvent::EaStreamClosed { stream_id } => {
             info!(stream_id, "EA stream closed");
-            if active_ea
-                .as_ref()
-                .is_some_and(|active| active.stream_id == stream_id)
-            {
-                *active_ea = None;
+            if let Some(active) = active_ea.take_if(|active| active.stream_id == stream_id) {
+                app_manager.close_session(active.local_session_id).await;
                 *ea_inbound_rx = None;
             }
         }
@@ -1168,52 +1176,75 @@ async fn handle_websocket_message_new(
         return Ok(());
     }
 
-    if let Some(active) = active_ea {
-        if let Some(handler) = app_manager.get_handler_mut(NOCTURNE_EA_PROTOCOL) {
-            if let Some(mp_handler) = handler.as_msgpack_mut() {
-                mp_handler.mark_as_websocket_message(message.id.clone());
-                if method == "spotify.image.fetch" {
-                    if let Some(url) = params.get("url").and_then(|url| url.as_str()) {
-                        mp_handler.mark_as_image_request(message.id.clone(), url.to_string());
-                    }
-                }
-                if method == "device.time.get" {
-                    mp_handler.mark_method_for_message(message.id.clone(), method.to_string());
-                }
-            }
-        }
-
-        let json_message = crate::app::msgpack::MsgPackMessage::Call {
-            id: message.id.clone(),
-            method: method.to_string(),
-            params,
-        };
-        let msgpack_data = rmp_serde::to_vec_named(&json_message)?;
-        let chunks = MsgPackProtocolHandler::create_chunks(&msgpack_data)?;
-        info!(
+    let error = match active_ea {
+        Some(active) => match send_ea_request(
+            app_manager
+                .get_handler_mut(NOCTURNE_EA_PROTOCOL)
+                .and_then(AppProtocolHandlerEnum::as_msgpack_mut),
+            &message.id,
             method,
-            id = %message.id,
-            session = active.local_session_id,
-            chunks = chunks.len(),
-            "TO_IPHONE: Sending request via EA stream"
-        );
-        for chunk in chunks {
-            active
-                .outbound
-                .send(EaPriority::Normal, chunk)
-                .await
-                .map_err(|err| NocturnedError::Iap2Protocol(err.to_string()))?;
-        }
-    } else if let Some(ws_server) = websocket_server {
-        warn!("No active EA stream to route WebSocket message");
-        let error = "No active EA session".to_string();
+            params,
+            |chunk| active.outbound.send(EaPriority::Normal, chunk),
+        )
+        .await
+        {
+            Ok(()) => return Ok(()),
+            Err(error) => error.to_string(),
+        },
+        None => "No active EA session".to_owned(),
+    };
+    warn!(method, %error, "Failed to forward WebSocket request");
+    if let Some(ws_server) = websocket_server {
         if method == "spotify.image.fetch" {
             ws_server.fail_image_fetch(&message.id, error).await;
         } else {
             ws_server.send_error(message.id.clone(), error).await;
         }
     }
+    Ok(())
+}
 
+async fn send_ea_request<F, E>(
+    handler: Option<&mut MsgPackProtocolHandler>,
+    id: &str,
+    method: &str,
+    params: serde_json::Value,
+    mut send: impl FnMut(Bytes) -> F,
+) -> Result<()>
+where
+    F: std::future::Future<Output = std::result::Result<(), E>>,
+    E: std::fmt::Display,
+{
+    let image_url = (method == "spotify.image.fetch")
+        .then(|| params.get("url")?.as_str().map(str::to_owned))
+        .flatten();
+    let request = crate::app::msgpack::MsgPackMessage::Call {
+        id: id.to_owned(),
+        method: method.to_owned(),
+        params,
+    };
+    let msgpack_data = rmp_serde::to_vec_named(&request)?;
+    let chunks = MsgPackProtocolHandler::create_chunks(&msgpack_data)?;
+    info!(
+        method,
+        id,
+        chunks = chunks.len(),
+        "TO_IPHONE: Sending request via EA stream"
+    );
+    for chunk in chunks {
+        send(chunk)
+            .await
+            .map_err(|err| NocturnedError::Iap2Protocol(err.to_string()))?;
+    }
+    if let Some(handler) = handler {
+        handler.mark_as_websocket_message(id.to_owned());
+        if let Some(url) = image_url {
+            handler.mark_as_image_request(id.to_owned(), url);
+        }
+        if method == "device.time.get" {
+            handler.mark_method_for_message(id.to_owned(), method.to_owned());
+        }
+    }
     Ok(())
 }
 
@@ -1573,6 +1604,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_ea_send_never_leaves_artwork_pending() {
+        let mut handler = MsgPackProtocolHandler::new(None);
+        for (params, expected_error) in [
+            (serde_json::json!({"url":"cover"}), "closed"),
+            (
+                serde_json::json!({"url":"cover","padding":"x".repeat(2_100_000)}),
+                "maximum is 1000",
+            ),
+        ] {
+            let result = send_ea_request(
+                Some(&mut handler),
+                "request",
+                "spotify.image.fetch",
+                params,
+                |_| std::future::ready(Err("closed")),
+            )
+            .await;
+            assert!(result.unwrap_err().to_string().contains(expected_error));
+            assert!(!handler.is_awaiting_image(ARTWORK_HOLD_LIMIT));
+        }
+    }
+
+    #[tokio::test]
+    async fn local_disconnect_gives_link_time_to_send_reset() {
+        let (commands, mut rx) = mpsc::channel(1);
+        let (sent, received) = tokio::sync::oneshot::channel();
+        let link = AbortOnDropHandle::new(tokio::spawn(async move {
+            assert!(matches!(rx.recv().await, Some(Iap2Command::Disconnect)));
+            tokio::task::yield_now().await;
+            sent.send(()).unwrap();
+        }));
+        disconnect_link(&commands, link).await;
+        received.await.expect("link could not finish disconnect");
+    }
+
+    #[tokio::test]
     async fn close_waits_for_transport_shutdown_before_reporting_stopped() {
         let connection = test_connection();
         let disconnect = connection.disconnect.clone();
@@ -1738,6 +1805,24 @@ mod tests {
                 playback_speed_hundredths: Some(speed_hundredths),
                 ..Default::default()
             }),
+        }
+    }
+
+    #[test]
+    fn now_playing_preserves_artist_names_and_strips_separate_badges() {
+        for (artist, expected) in [
+            ("Lossless", "Lossless"),
+            ("The Lossless Band", "The Lossless Band"),
+            ("Video Available Soon", "Video Available Soon"),
+            ("Artist • Lossless", "Artist"),
+            ("Video Available • Artist • Lossless", "Artist"),
+        ] {
+            let state = NowPlayingState {
+                artist: Some(artist.into()),
+                ..Default::default()
+            };
+            let event = media_control_payload(state.to_event(Instant::now()));
+            assert_eq!(event["media_item_attributes"]["MediaItemArtist"], expected);
         }
     }
 

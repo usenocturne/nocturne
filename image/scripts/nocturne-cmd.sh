@@ -38,7 +38,7 @@ END="__SB_END_${TAG}__"
 
 BEFORE=$(wc -c < "$LOG")
 
-printf 'echo %s; %s; echo %s\n' "$BEGIN" "$CMD" "$END" > "$IN"
+printf 'echo __SB_BEGIN_"%s"__; %s; echo __SB_END_"%s"__\n' "$TAG" "$CMD" "$TAG" > "$IN"
 
 deadline=$(($(date +%s) + TIMEOUT))
 while ! tail -c +$((BEFORE + 1)) "$LOG" 2> /dev/null | grep -q "$END"; do

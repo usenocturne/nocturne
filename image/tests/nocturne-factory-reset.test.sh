@@ -22,6 +22,7 @@ printf 'state\n' > "$TEST_ROOT/var/lib/nocturne/state/state.db"
 printf 'transfer\n' > "$TEST_ROOT/var/lib/nocturne/transfers/update"
 printf 'webapp\n' > "$TEST_ROOT/var/nocturne/webapps/custom"
 printf 'connector\n' > "$TEST_ROOT/var/lib/nocturne/known-macos-connectors.json"
+touch "$TEST_ROOT/var/lib/nocturne/app-launch.json"
 printf 'ota\n' > "$TEST_ROOT/var/lib/nocturne/ota-current.json"
 printf '4.1.2\n' > "$TEST_ROOT/var/lib/bandaid/nocturne/.floor-version"
 printf 'identity\n' > "$TEST_ROOT/var/lib/superbird/meta.json"
@@ -38,6 +39,7 @@ test -z "$(find "$TEST_ROOT/var/lib/nocturne/transfers" -mindepth 1 -maxdepth 1 
 test -z "$(find "$TEST_ROOT/var/nocturne" -mindepth 1 -maxdepth 1 -print -prune)"
 test ! -e "$TEST_ROOT/var/lib/nocturne/known-macos-connectors.json"
 test ! -e "$TEST_ROOT/var/lib/nocturne/ota-current.json"
+test ! -e "$TEST_ROOT/var/lib/nocturne/app-launch.json"
 test "$(cat "$TEST_ROOT/var/lib/bandaid/nocturne/.floor-version")" = 4.1.2
 test "$(cat "$TEST_ROOT/var/lib/superbird/meta.json")" = identity
 

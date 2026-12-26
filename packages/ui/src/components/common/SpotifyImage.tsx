@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useRef } from "react";
 import type { CSSProperties, ImgHTMLAttributes } from "react";
 import { useImageLoader } from "../../hooks/useImageLoader";
 import type { SpotifyImage as SpotifyImageEntry } from "../../types";
+import { extractColorsFromImage } from "../../utils/colorExtractor";
 import {
   imageDataStringToSource,
   normalizeInlineImageSource,
@@ -219,20 +220,14 @@ export default function SpotifyImage({
       setHasError(false);
 
       if (extractColors && onColorsExtracted) {
-        import("../../utils/colorExtractor").then(
-          ({ extractColorsFromImage }) => {
-            extractColorsFromImage(imageUrl).then((colors) => {
-              if (
-                colors &&
-                onColorsExtracted &&
-                isMountedRef.current &&
-                currentImageUrlRef.current === requestedImageUrl
-              ) {
-                onColorsExtracted(colors);
-              }
-            });
-          },
-        );
+        extractColorsFromImage(imageUrl).then((colors) => {
+          if (
+            isMountedRef.current &&
+            currentImageUrlRef.current === requestedImageUrl
+          ) {
+            onColorsExtracted(colors);
+          }
+        });
       }
 
       if (onLoad) {
@@ -411,6 +406,14 @@ export default function SpotifyImage({
   }, [cleanupBlobUrl, clearStaleGraceTimer]);
 
   useEffect(() => {
+    if (
+      activeLoadCancelRef.current &&
+      currentImageUrlRef.current === imageUrl &&
+      !disableSpotifyFetch &&
+      !useDirectUrl
+    ) {
+      return;
+    }
     activeLoadCancelRef.current?.();
     activeLoadCancelRef.current = null;
     currentImageUrlRef.current = imageUrl ?? null;
@@ -428,6 +431,8 @@ export default function SpotifyImage({
   }, [
     imageUrl,
     loadImageData,
+    disableSpotifyFetch,
+    useDirectUrl,
     fallbackSrc,
     cleanupBlobUrl,
     clearStaleGraceTimer,

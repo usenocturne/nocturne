@@ -32,11 +32,19 @@ impl BandaidSwap {
         remove_path_if_exists(&staging).await?;
         fs::create_dir_all(&staging).await?;
 
-        if let Err(err) = extract_archive(archive_path, &staging).await {
-            let _ = fs::remove_dir_all(&staging).await;
-            return Err(err.into());
+        let result = self.install_staged(archive_path, &staging).await;
+        if let Err(error) = fs::remove_dir_all(&staging).await {
+            tracing::warn!(%error, "Failed to clean bandaid staging directory");
         }
+        result
+    }
 
+    async fn install_staged(
+        &self,
+        archive_path: &Path,
+        staging: &Path,
+    ) -> Result<(), BandaidSwapError> {
+        extract_archive(archive_path, staging).await?;
         let staged_daemon = staging.join(DAEMON_DIR).join(DAEMON_CURRENT);
         let staged_ui = staging.join(WEBAPPS_DIR).join(UI_CURRENT);
         validate_file(&staged_daemon, "daemon/nocturned.current").await?;
@@ -72,8 +80,6 @@ impl BandaidSwap {
             &ui_next,
         )
         .await?;
-
-        let _ = fs::remove_dir_all(&staging).await;
         Ok(())
     }
 }
@@ -300,6 +306,7 @@ mod tests {
             .unwrap_err();
 
         assert!(err.to_string().contains("webapps/ui"));
+        assert!(!root.path().join(STAGING_DIR).exists());
         assert!(!root.path().join(DAEMON_DIR).join(DAEMON_CURRENT).exists());
         assert!(!root.path().join(WEBAPPS_DIR).join(UI_CURRENT).exists());
     }

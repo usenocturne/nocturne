@@ -57,6 +57,27 @@ function artistList(value: unknown): SpotifyArtist[] | undefined {
   });
 }
 
+export function connectVolumePercent(
+  device: Record<string, unknown>,
+): number | null {
+  if (device.volume === undefined) {
+    const steps = number(record(device.capabilities)?.volume_steps);
+    return steps !== undefined && Number.isSafeInteger(steps) && steps > 0
+      ? 0
+      : null;
+  }
+  const level = number(device.volume);
+  if (
+    level === undefined ||
+    !Number.isInteger(level) ||
+    level < 0 ||
+    level > 65535
+  ) {
+    return null;
+  }
+  return Math.round((level / 65535) * 100);
+}
+
 export function normalizeDealerCluster(value: unknown) {
   const payloads = record(value)?.payloads;
   const cluster = record(
@@ -65,7 +86,12 @@ export function normalizeDealerCluster(value: unknown) {
   if (!cluster) return null;
   const devices: Record<
     string,
-    { device_id: string; name?: string; device_type?: string; volume: number }
+    {
+      device_id: string;
+      name?: string;
+      device_type?: string;
+      volume_percent: number | null;
+    }
   > = {};
   for (const [id, raw] of Object.entries(record(cluster.devices) ?? {})) {
     const device = record(raw);
@@ -74,7 +100,7 @@ export function normalizeDealerCluster(value: unknown) {
         device_id: text(device.device_id) || id,
         name: text(device.name),
         device_type: text(device.device_type),
-        volume: number(device.volume) ?? 0,
+        volume_percent: connectVolumePercent(device),
       };
   }
   const state = record(cluster.player_state);

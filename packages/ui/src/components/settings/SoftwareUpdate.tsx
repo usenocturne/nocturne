@@ -17,6 +17,7 @@ import {
   useOTA,
 } from "../../contexts/OTAContext";
 import type { OtaActivateRequest, OtaActivateResponse } from "@schema/ota";
+import type { DevicePowerRebootResponse } from "@schema/device";
 
 const PHASE_LABELS: Record<string, string> = {
   downloading: "Downloading update…",
@@ -117,6 +118,7 @@ const SoftwareUpdate = () => {
   const { settings } = useSettings();
   const {
     isActive,
+    isRestored,
     kind,
     version: updateVersion,
     phase,
@@ -179,15 +181,23 @@ const SoftwareUpdate = () => {
         setIsApplying(false);
       }
     } else {
-      clearOtaProgress();
-      sendNocturneWsRequest("device.power.reboot", {}).catch((err) => {
+      try {
+        const response = await sendNocturneWsRequest<DevicePowerRebootResponse>(
+          "device.power.reboot",
+          {},
+        );
+        if (!response.success) {
+          throw new Error(response.error || "Failed to restart the device");
+        }
+        clearOtaProgress();
+      } catch (err) {
         console.error("Restart request failed:", err);
         setApplyError(
           err instanceof Error ? err.message : "Failed to restart the device",
         );
         applyPendingRef.current = false;
         setIsApplying(false);
-      });
+      }
     }
   }, [clearOtaProgress, kind, reloadOnly]);
 
@@ -197,6 +207,10 @@ const SoftwareUpdate = () => {
         <StatusRow spinning>Loading…</StatusRow>
       </div>
     );
+  }
+
+  if (isActive && isRestored) {
+    return <StatusRow spinning>Recovering update status…</StatusRow>;
   }
 
   if (isActive) {

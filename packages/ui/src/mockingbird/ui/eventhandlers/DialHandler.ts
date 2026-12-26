@@ -139,6 +139,7 @@ const reactToDial = (hardwareEvents: HardwareEvents, rootStore: RootStore) => {
         break;
 
       case "tracklist":
+        viewStore.resetNpvTimeout();
         if (
           tracklistStore.tracklistUiState.leftItem &&
           tracklistStore.tracklistUiState.leftItem !==
@@ -195,6 +196,7 @@ const reactToDial = (hardwareEvents: HardwareEvents, rootStore: RootStore) => {
         break;
 
       case "tracklist":
+        viewStore.resetNpvTimeout();
         if (
           tracklistStore.tracklistUiState.rightItem &&
           tracklistStore.tracklistUiState.rightItem !==

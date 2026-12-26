@@ -1875,6 +1875,7 @@ export function useSpotifyPlayerState() {
   const resetPlaybackState = useCallback(
     (force = false) => {
       if (force || !initialFetchInProgress) {
+        currentPlaybackRef.current = null;
         setCurrentPlayback(null);
         setCurrentlyPlayingAlbum(null);
       }
@@ -2041,14 +2042,6 @@ export function useSpotifyPlayerState() {
             lastSpotifyDeviceStateChange = Date.now();
           }
 
-          if (
-            currentPlaybackRef.current?.item?.is_phone_media &&
-            phoneMediaArtworkBlobUrl
-          ) {
-            URL.revokeObjectURL(phoneMediaArtworkBlobUrl);
-            phoneMediaArtworkBlobUrl = null;
-          }
-
           const previousItem = currentPlaybackRef.current?.item;
           const prevBlobUrl = previousItem?.album?.images?.[0]?.url;
           const shouldPreserveBlobArtwork =
@@ -2199,9 +2192,7 @@ export function useSpotifyPlayerState() {
                           is_active: true,
                           name: device.name,
                           type: device.device_type,
-                          volume_percent: Math.round(
-                            (device.volume / 65535) * 100,
-                          ),
+                          volume_percent: device.volume_percent,
                         }
                       : null;
                   })()
@@ -2702,13 +2693,13 @@ export function useSpotifyPlayerState() {
         );
         const likeState = normalizePhoneMediaLikeState(media);
 
-        const newTrackUri = `local:media:${title}`;
         const newTrackId = getPhoneMediaTrackId(
           playback.PlaybackAppName,
           title,
           artist,
           albumName,
         );
+        const newTrackUri = `local:media:${newTrackId}`;
         const cachedArtworkForTrack = artworkCache.get(newTrackUri);
 
         const transformedState = {

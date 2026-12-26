@@ -108,9 +108,15 @@ class Jellyfish extends Component<
 
   constructor(props: { voiceStore: VoiceStore }) {
     super(props);
+    this.error = props.voiceStore.error;
+    this.thinking = props.voiceStore.thinking;
     this.state = {
       disappearing: false,
-      animationState: animationStates.LISTENING,
+      animationState: this.error
+        ? animationStates.ERROR
+        : this.thinking
+          ? animationStates.THINKING
+          : animationStates.LISTENING,
     };
     this.canvasRef = React.createRef<HTMLCanvasElement>();
   }
@@ -157,8 +163,17 @@ class Jellyfish extends Component<
 
   maybeUpdateState(t: number) {
     if (
+      !this.thinking &&
+      !this.error &&
+      (this.state.animationState === animationStates.THINKING ||
+        this.state.animationState === animationStates.LISTENING_TO_THINKING)
+    ) {
+      window.clearTimeout(this.transitionTimeoutId);
+      this.setState({ animationState: animationStates.LISTENING });
+    } else if (
       this.state.animationState === animationStates.LISTENING &&
-      this.thinking
+      this.thinking &&
+      !this.error
     ) {
       this.setState({
         animationState: animationStates.LISTENING_TO_THINKING,

@@ -161,6 +161,7 @@ pub enum Command {
         source: OtaSource,
     },
     Abandon {
+        ack: oneshot::Sender<bool>,
         update_id: String,
         source: OtaSource,
     },
@@ -493,8 +494,12 @@ impl OtaActor {
                 Command::AssetRangeChunk { chunk, source } => {
                     self.handle_asset_range_chunk(chunk, &source).await
                 }
-                Command::Abandon { update_id, source } => {
-                    self.handle_abandon(update_id, &source).await
+                Command::Abandon {
+                    update_id,
+                    source,
+                    ack,
+                } => {
+                    let _ = ack.send(self.handle_abandon(update_id, &source).await);
                 }
                 Command::DownloadProgress {
                     update_id,
@@ -1033,10 +1038,10 @@ impl OtaActor {
         }
     }
 
-    async fn handle_abandon(&mut self, update_id: String, source: &OtaSource) {
+    async fn handle_abandon(&mut self, update_id: String, source: &OtaSource) -> bool {
         if let Err(reason) = validate_update_id(&update_id) {
             warn!(%update_id, %reason, "rejecting invalid OTA abandon id");
-            return;
+            return false;
         }
         let (active, writing) = match &self.state {
             OtaState::Streaming {
@@ -1053,7 +1058,7 @@ impl OtaActor {
         };
         if !active {
             warn!(%update_id, ?source, "ignoring OTA abandon from a non-active source");
-            return;
+            return false;
         }
         if writing {
             warn!(%update_id, "ignoring OTA abandon after writing has started");
@@ -1063,7 +1068,7 @@ impl OtaActor {
                 format!("ota {update_id} cannot be abandoned while writing"),
             )
             .await;
-            return;
+            return false;
         }
 
         info!(%update_id, "abandoning OTA update");
@@ -1079,6 +1084,7 @@ impl OtaActor {
             format!("ota {update_id} abandoned by companion"),
         )
         .await;
+        true
     }
 
     /// Re-emits companion-reported download progress as an `OtaPhase::Downloading`
@@ -3258,14 +3264,17 @@ mod tests {
         let (_bytes, sha, size) = fixture();
         do_begin(&handle, &sha, size).await.expect("first begin ok");
 
+        let (ack, accepted) = oneshot::channel();
         handle
             .cmd_tx
             .send(Command::Abandon {
+                ack,
                 update_id: sha.clone(),
                 source: test_source(),
             })
             .await
             .unwrap();
+        assert!(accepted.await.unwrap());
         let terminal = timeout(Duration::from_secs(2), async {
             loop {
                 if let OtaEvent::Error(error) = events_rx.recv().await.unwrap() {
@@ -3284,14 +3293,17 @@ mod tests {
             .unwrap());
         assert!(manifest::load(root.path()).await.unwrap().is_none());
 
+        let (ack, accepted) = oneshot::channel();
         handle
             .cmd_tx
             .send(Command::Abandon {
+                ack,
                 update_id: sha.clone(),
                 source: test_source(),
             })
             .await
             .unwrap();
+        assert!(!accepted.await.unwrap());
         do_begin(&handle, &sha, size)
             .await
             .expect("next begin after duplicate abandon should succeed");
@@ -3350,7 +3362,7 @@ mod tests {
                 OtaSource::new(source.peer, Some("stale".into())),
             ),
         ] {
-            actor.handle_abandon(id, &candidate).await;
+            assert!(!actor.handle_abandon(id, &candidate).await);
             assert!(matches!(actor.state, OtaState::Streaming { .. }));
             assert_eq!(manifest::load(root.path()).await.unwrap(), persisted);
             assert!(tokio::fs::try_exists(actor.transfers.path(&sha))
@@ -3370,7 +3382,7 @@ mod tests {
             write_id: uuid::Uuid::new_v4(),
             target_slot: None,
         };
-        actor.handle_abandon(sha.clone(), &source).await;
+        assert!(!actor.handle_abandon(sha.clone(), &source).await);
         assert!(matches!(actor.state, OtaState::Writing { .. }));
         assert_eq!(manifest::load(root.path()).await.unwrap(), persisted);
         assert!(tokio::fs::try_exists(actor.transfers.path(&sha))

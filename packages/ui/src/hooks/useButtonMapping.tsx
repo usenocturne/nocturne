@@ -57,6 +57,11 @@ export function useButtonMapping({
     [contentId, contentType, contentImage, contentName],
   );
 
+  const holdActions = useRef({ saveButtonMapping, setIgnoreNextRelease });
+  useEffect(() => {
+    holdActions.current = { saveButtonMapping, setIgnoreNextRelease };
+  }, [saveButtonMapping, setIgnoreNextRelease]);
+
   const setTrackUris = useCallback((uris: unknown) => {
     trackUrisRef.current = Array.isArray(uris)
       ? uris.filter((uri): uri is string => typeof uri === "string")
@@ -79,11 +84,8 @@ export function useButtonMapping({
           setMappingInProgress(true);
           isMappingRef.current = true;
 
-          if (setIgnoreNextRelease) {
-            setIgnoreNextRelease(true);
-          }
-
-          saveButtonMapping(buttonNumber);
+          holdActions.current.setIgnoreNextRelease?.(true);
+          holdActions.current.saveButtonMapping(buttonNumber);
 
           setActiveButton(buttonNumber);
           setShowMappingOverlay(true);
@@ -100,7 +102,7 @@ export function useButtonMapping({
 
       e.preventDefault();
     },
-    [isActive, saveButtonMapping, setIgnoreNextRelease],
+    [isActive],
   );
 
   const handleKeyUp = useCallback(
@@ -135,6 +137,7 @@ export function useButtonMapping({
       Object.keys(longPressTimers.current).forEach((key) => {
         if (longPressTimers.current[key]) {
           clearTimeout(longPressTimers.current[key]);
+          longPressTimers.current[key] = null;
         }
       });
     };

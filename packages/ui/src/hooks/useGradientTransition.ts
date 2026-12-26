@@ -265,7 +265,11 @@ const filterColors = (colors: string[]) => {
 
 const initialMeshGradient = generateMeshGradient(DEFAULT_HEX_COLORS);
 
-const _colorCache = new Map();
+const _colorCache = new Map<
+  string,
+  { filteredColors: string[]; timestamp: number }
+>();
+const MAX_COLOR_CACHE_SIZE = 64;
 const COLOR_CACHE_TTL = 5 * 60 * 1000;
 
 export const createGradientRequestTracker = () => {
@@ -489,9 +493,19 @@ export function useGradientTransition(activeSection: string | null) {
             }
 
             newColorsForImageSection = filterColors(extracted);
+            const now = Date.now();
+            _colorCache.delete(normalizedImageUrl);
+            for (const [key, entry] of _colorCache) {
+              if (
+                now - entry.timestamp >= COLOR_CACHE_TTL ||
+                _colorCache.size >= MAX_COLOR_CACHE_SIZE
+              ) {
+                _colorCache.delete(key);
+              }
+            }
             _colorCache.set(normalizedImageUrl, {
               filteredColors: newColorsForImageSection,
-              timestamp: Date.now(),
+              timestamp: now,
             });
           }
         } catch (error) {

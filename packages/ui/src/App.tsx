@@ -5,7 +5,11 @@ import { LazyBoundary } from "./components/common/ErrorBoundary";
 import ErrorScreen from "./components/common/ErrorScreen";
 import GradientBackground from "./components/common/GradientBackground";
 import { useGradientState } from "./hooks/useGradientState";
-import { DeviceSwitcherContext } from "./hooks/useSpotifyPlayerControls";
+import {
+  DeviceSwitcherContext,
+  useSpotifyPlayerControls,
+  type PlaybackIntent as DeviceSwitcherIntent,
+} from "./hooks/useSpotifyPlayerControls";
 import {
   useBluetooth,
   useSystemUpdate,
@@ -65,12 +69,6 @@ type GlobalButtonMappingOptions = {
   currentPlayback: SpotifyPlayback | null;
   spotifyUserId?: string | null;
 };
-
-interface DeviceSwitcherIntent {
-  trackUriToPlay?: string | null;
-  contextUriToPlay?: string | null;
-  urisToPlay?: string[] | null;
-}
 
 const isStringArray = (value: unknown): value is string[] =>
   Array.isArray(value) && value.every((item) => typeof item === "string");
@@ -303,7 +301,6 @@ function useGlobalButtonMapping({
               }
             }
           }
-          localStorage.setItem("playingLikedSongs", "true");
         }
 
         let success = false;
@@ -458,7 +455,6 @@ function AppContent() {
   const displaySleepRequestPromiseRef = useRef<Promise<unknown> | null>(null);
   const displayWakeRequestPromiseRef = useRef<Promise<unknown> | null>(null);
   const wakeInputBlockUntilRef = useRef(0);
-  const ignoreWakeLockButtonReleaseRef = useRef(false);
   const [displayWakeSequence, setDisplayWakeSequence] = useState(0);
   const [showNetworkBanner, setShowNetworkBanner] = useState(false);
   const [showExhaustedReconnectScreen, setShowExhaustedReconnectScreen] =
@@ -509,7 +505,6 @@ function AppContent() {
     refreshPlaybackState,
     isReceivingNowPlayingUpdates,
     playerEventSequence,
-    playerControls,
     recentAlbums,
     userPlaylists,
     topArtists,
@@ -883,19 +878,18 @@ function AppContent() {
     if (!hasSeenTutorialFlag) return;
     if (showTutorial) return;
     if (startSectionAppliedRef.current) return;
-    if (isSpotifyAuthenticated !== true) return;
+    if (!hasStoredBluetoothDevice && isSpotifyAuthenticated !== true) return;
 
-    const shouldStartWithNowPlaying =
-      localStorage.getItem("startWithNowPlaying") === "true";
-    if (shouldStartWithNowPlaying) {
+    if (settings.startWithNowPlaying) {
       setActiveSection("nowPlaying");
     }
     startSectionAppliedRef.current = true;
   }, [
     hasSeenTutorialFlag,
     showTutorial,
+    hasStoredBluetoothDevice,
     isSpotifyAuthenticated,
-    setActiveSection,
+    settings.startWithNowPlaying,
   ]);
 
   useEffect(() => {
@@ -909,7 +903,6 @@ function AppContent() {
       splashFlowWithDeviceRef.current = true;
       setShowSplash(false);
       setShowAuthScreen(false);
-      setActiveSection("nowPlaying");
     } else {
       setShowSplash(false);
       if (!hasSeenTutorialFlag) {
@@ -951,31 +944,6 @@ function AppContent() {
   const playerIsActiveRef = useRef(playerIsActive);
   playerIsActiveRef.current = playerIsActive;
 
-  const {
-    showMappingOverlay: showGlobalMappingOverlay,
-    activeButton: globalActiveButton,
-    setIgnoreNextRelease,
-  } = useGlobalButtonMapping({
-    playTrack: playerControls.playTrack,
-    playDJMix: playerControls.playDJMix,
-    refreshPlaybackState,
-    setActiveSection,
-    isTutorialActive: showTutorial,
-    isDisabled:
-      powerMenuVisible ||
-      isUpdating ||
-      isMockingbirdEnabled ||
-      presentedIncomingCall !== null,
-    currentPlayback,
-    spotifyUserId,
-  });
-
-  useEffect(() => {
-    if (showGlobalMappingOverlay) {
-      setHasShownMappingOverlay(true);
-    }
-  }, [showGlobalMappingOverlay]);
-
   const handleOpenDeviceSwitcher = useCallback(
     (
       playbackIntentOrDevices:
@@ -1007,6 +975,35 @@ function AppContent() {
     [],
   );
 
+  const playerControls = useSpotifyPlayerControls(
+    currentPlayback,
+    handleOpenDeviceSwitcher,
+  );
+  const {
+    showMappingOverlay: showGlobalMappingOverlay,
+    activeButton: globalActiveButton,
+    setIgnoreNextRelease,
+  } = useGlobalButtonMapping({
+    playTrack: playerControls.playTrack,
+    playDJMix: playerControls.playDJMix,
+    refreshPlaybackState,
+    setActiveSection,
+    isTutorialActive: showTutorial,
+    isDisabled:
+      powerMenuVisible ||
+      isUpdating ||
+      isMockingbirdEnabled ||
+      presentedIncomingCall !== null,
+    currentPlayback,
+    spotifyUserId,
+  });
+
+  useEffect(() => {
+    if (showGlobalMappingOverlay) {
+      setHasShownMappingOverlay(true);
+    }
+  }, [showGlobalMappingOverlay]);
+
   const handleCloseDeviceSwitcher = useCallback(
     (selectedDeviceId: string | null = null) => {
       setIsDeviceSwitcherOpen(false);
@@ -1022,6 +1019,7 @@ function AppContent() {
               contextUriToPlay,
               null,
               selectedDeviceId,
+              playbackIntentOnDeviceSwitch.playlistPosition,
             );
           } else if (urisToPlay && urisToPlay.length > 0) {
             success = await playerControls.playTrack(
@@ -1389,25 +1387,23 @@ function AppContent() {
       }
     };
 
+    let wakeButtonHeld = false;
     const handleWakeInput = (event: Event) => {
       const isSleeping =
         displaySleepingRef.current || displaySleepRequestedRef.current;
+      let blocked = isSleeping || Date.now() < wakeInputBlockUntilRef.current;
 
-      if (isSleeping) {
-        stopWakeEvent(event);
-        if (
-          event instanceof KeyboardEvent &&
-          event.type === "keydown" &&
-          event.key.toLowerCase() === "m"
-        ) {
-          ignoreWakeLockButtonReleaseRef.current = true;
+      if (event instanceof KeyboardEvent && event.key.toLowerCase() === "m") {
+        if (event.type === "keydown" && !event.repeat) {
+          wakeButtonHeld = blocked;
         }
-        wakeDisplay();
-        return;
+        blocked ||= wakeButtonHeld;
+        if (event.type === "keyup") wakeButtonHeld = false;
       }
 
-      if (Date.now() < wakeInputBlockUntilRef.current) {
+      if (blocked) {
         stopWakeEvent(event);
+        if (isSleeping) wakeDisplay();
       }
     };
 
@@ -1501,7 +1497,7 @@ function AppContent() {
   }, [currentPlayback, playerIsActive, wakeDisplay]);
 
   useEffect(() => {
-    if (!currentPlayback?.is_playing) return;
+    if (!playerIsActive) return;
 
     if (!idleLockActiveRef.current) return;
 
@@ -1514,7 +1510,7 @@ function AppContent() {
     }
 
     idleLockActiveRef.current = false;
-  }, [currentPlayback]);
+  }, [playerIsActive]);
 
   useEffect(() => {
     if (
@@ -1685,15 +1681,6 @@ function AppContent() {
       if (!e.key || e.key.toLowerCase() !== "m") return;
 
       if (presentedIncomingCall) return;
-
-      if (ignoreWakeLockButtonReleaseRef.current) {
-        ignoreWakeLockButtonReleaseRef.current = false;
-        if (e.cancelable) {
-          e.preventDefault();
-        }
-        e.stopPropagation();
-        return;
-      }
 
       if (holdTimerRef.current) {
         clearTimeout(holdTimerRef.current);

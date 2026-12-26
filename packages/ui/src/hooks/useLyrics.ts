@@ -125,8 +125,7 @@ export function useLyrics(
   }, [lyrics]);
 
   const fetchLyrics = useCallback(
-    async (item: SpotifyPlaybackItem | null | undefined, trackKey?: string) => {
-      if (!item) return;
+    async (item: SpotifyPlaybackItem, requestKey: string) => {
       const metadataOnly = isMetadataOnlyLyricsItem(item);
       const canFetchLyrics = canFetchLyricsForItem(item, {
         wsConnected,
@@ -134,7 +133,7 @@ export function useLyrics(
         isSpotifyReady,
       });
       if (!canFetchLyrics) return;
-      const requestKey = trackKey || getLyricsTrackKey(item);
+      lyricsTrackKeyRef.current = requestKey;
       const requestGeneration = ++lyricsRequestGenerationRef.current;
       const isCurrentRequest = () =>
         isLyricsRequestCurrent(
@@ -186,48 +185,36 @@ export function useLyrics(
     [appReady, isSpotifyReady, sendSpotifyCommand, wsConnected],
   );
 
-  const toggleLyrics = useCallback(async () => {
-    const newShowLyrics = !showLyrics;
-    setShowLyrics(newShowLyrics);
+  const toggleLyrics = useCallback(() => {
+    setShowLyrics((visible) => !visible);
+  }, []);
 
-    if (!newShowLyrics) {
-      lyricsRequestGenerationRef.current += 1;
-      setIsLoading(false);
-      return;
-    }
-
-    if (!currentPlayback?.item) return;
-    const trackKey = getLyricsTrackKey(currentPlayback.item);
-    lyricsTrackKeyRef.current = trackKey;
-    setLyrics([]);
-    setError(null);
-    setCurrentLyricIndex(-1);
-    await fetchLyrics(currentPlayback.item, trackKey);
-  }, [showLyrics, currentPlayback?.item, fetchLyrics]);
-
+  const item = currentPlayback?.item;
+  const trackKey = getLyricsTrackKey(item);
   useEffect(() => {
-    if (!currentPlayback || currentPlayback?.item?.type === "episode") {
-      lyricsRequestGenerationRef.current += 1;
-      lyricsTrackKeyRef.current = null;
-      setShowLyrics(false);
-      setLyrics([]);
-      setError(null);
-      setCurrentLyricIndex(-1);
-      setIsLoading(false);
-      return;
-    }
-
-    const trackKey = getLyricsTrackKey(currentPlayback.item);
-    if (!trackKey || trackKey === lyricsTrackKeyRef.current) return;
-
     lyricsRequestGenerationRef.current += 1;
-    lyricsTrackKeyRef.current = trackKey;
+    lyricsTrackKeyRef.current = null;
     setLyrics([]);
     setError(null);
     setCurrentLyricIndex(-1);
     setIsLoading(false);
-    if (showLyrics) fetchLyrics(currentPlayback.item, trackKey);
-  }, [showLyrics, currentPlayback?.item, fetchLyrics]);
+    setAutoScrollSuspended(false);
+    setResumeOnNextLyric(false);
+    if (autoScrollTimeoutRef.current) {
+      clearTimeout(autoScrollTimeoutRef.current);
+      autoScrollTimeoutRef.current = null;
+    }
+  }, [showLyrics, trackKey]);
+
+  useEffect(() => {
+    if (!showLyrics || !item || item.type === "episode") {
+      if (showLyrics) setShowLyrics(false);
+      return;
+    }
+    if (trackKey && trackKey !== lyricsTrackKeyRef.current) {
+      void fetchLyrics(item, trackKey);
+    }
+  }, [showLyrics, item, trackKey, fetchLyrics]);
 
   useEffect(() => {
     if (lyrics.length > 0 && progressMs !== undefined) {
@@ -378,7 +365,7 @@ export function useLyrics(
       container.removeEventListener("touchend", handleTouchEnd);
       if (scrollTimeout) clearTimeout(scrollTimeout);
     };
-  }, [showLyrics]);
+  }, [showLyrics, trackKey]);
 
   useEffect(() => {
     return () => {

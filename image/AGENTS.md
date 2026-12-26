@@ -90,7 +90,6 @@ just ssh                # interactive shell
 just console start && just cmd 'dmesg | tail -30' && just console stop
 just reboot-to-maskrom  # drop to 1b8e:c003 for full flashthing-cli reflash
 just flash              # full image via flashthing-cli
-just ota                # delta OTA push to a booted device
 ```
 
 ## Shared code and generated bindings

@@ -1,5 +1,10 @@
-import { beforeAll, describe, expect, test } from "bun:test";
-import SettingsStore, { OptionsMenuItemId } from "./SettingsStore";
+import { beforeAll, describe, expect, spyOn, test } from "bun:test";
+import * as bridge from "../../../hooks/useNocturned";
+import SettingsStore, {
+  OptionsMenuItemId,
+  MainMenuItemId,
+  AboutMenuItemId,
+} from "./SettingsStore";
 
 beforeAll(() => {
   const values = new Map();
@@ -272,4 +277,29 @@ describe("Mockingbird Launch Spotify setting", () => {
       labels.indexOf("Auto Launch App") + 1,
     );
   });
+});
+
+test("About retries a failed startup request on open and caches the successful device info", async () => {
+  const request = spyOn(bridge, "sendNocturneWsRequest")
+    .mockRejectedValueOnce(new Error("offline"))
+    .mockResolvedValue({ serial_number: "SN123", device: "Car Thing" });
+  try {
+    const store = createStore();
+    const about = store.settings.rows.find(
+      (item) => item.id === MainMenuItemId.ABOUT,
+    );
+    const serial = about.rows.find(
+      (item) => item.id === AboutMenuItemId.SERIAL,
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(store.submenuUiState.getKeyValue(serial)).toBe("Unknown");
+    store.gotoView(about);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(store.submenuUiState.getKeyValue(serial)).toBe("SN123");
+    store.handleBack();
+    store.gotoView(about);
+    expect(request).toHaveBeenCalledTimes(2);
+  } finally {
+    request.mockRestore();
+  }
 });

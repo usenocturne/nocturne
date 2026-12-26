@@ -35,6 +35,11 @@ import { normalizeSpotifyContext } from "../../../utils/spotifyContext";
 /** @typedef {import("@schema/spotify").SpotifyShowEpisodesRequest} SpotifyShowEpisodesRequest */
 
 type AbortFlag = { abort: boolean };
+type PlaylistCursor = {
+  offset: number;
+  total: number;
+  nextPosition: number | undefined;
+};
 
 const INITIAL_FETCH_SIZE = 30;
 const BACKGROUND_FETCH_SIZE = 50;
@@ -51,15 +56,47 @@ export const isSupportedUriType = (uri: string | null | undefined) => {
   );
 };
 
+const playlistPageBounds = (
+  data: PageResult<RawTrack | null> | null,
+  cursor?: PlaylistCursor,
+) => {
+  const count = pageItems(data).length;
+  const page = Array.isArray(data) ? undefined : data;
+  const requestedOffset = cursor?.offset ?? 0;
+  const requestedLimit = cursor ? BACKGROUND_FETCH_SIZE : INITIAL_FETCH_SIZE;
+  const offset = page?.offset ?? requestedOffset;
+  const span = page?.limit || count;
+  const reportedTotal = page?.total ?? cursor?.total;
+  const total = reportedTotal ?? offset + count;
+  const remaining = reportedTotal === undefined ? span : total - offset;
+  const expected = Math.min(page?.limit || requestedLimit, remaining);
+  const hasRawBounds =
+    page?.offset === requestedOffset &&
+    page.limit === requestedLimit &&
+    page.total === total &&
+    Array.isArray(page.items);
+
+  const positionsKnown =
+    offset === requestedOffset &&
+    (!cursor || total === cursor.total) &&
+    count <= Math.min(span, remaining) &&
+    (count >= expected || hasRawBounds);
+  const firstPosition = cursor ? cursor.nextPosition : 0;
+  return {
+    nextOffset: offset + span,
+    total,
+    firstPosition: positionsKnown ? firstPosition : undefined,
+  };
+};
+
 class TracklistUiState {
   declare interappActions: InterappActions;
   declare middlewareActions: MiddlewareActions;
   rootStore: RootStore;
   declare playTrack: PlayerControls["playTrack"];
   declare addToQueue: ((uri: string) => void) | undefined;
-  declare likeAlbumOrPlaylist:
-    | ((uri: string, liked: boolean) => void)
-    | undefined;
+  isLiked: boolean | undefined = undefined;
+  _saving = false;
   contextItem: TracklistContext = { uri: "", title: "" };
   selectedItem: TracklistItem | undefined = undefined;
   animateSliding = false;
@@ -99,6 +136,8 @@ class TracklistUiState {
       this._bgLoadAbort = null;
     }
     this.contextItem = { uri: "", title: "" };
+    this.isLiked = undefined;
+    this._saving = false;
     this.selectedItem = undefined;
     this.animateSliding = false;
     this.tracksData = [];
@@ -115,7 +154,10 @@ class TracklistUiState {
         ? contextItem
         : { ...contextItem, uri: normalizedUri };
 
-    if (normalizedContextItem.uri === this.contextUri) {
+    if (
+      normalizedContextItem.uri === this.contextUri &&
+      (this.isLoading || this.tracksList.length > 0)
+    ) {
       this.updateSelectedItem(this.currentlyPlayingTrackOrFirst, false);
       return;
     }
@@ -129,9 +171,7 @@ class TracklistUiState {
       return;
     }
 
-    if (this.rootStore.savedStore && this.rootStore.savedStore.loadSavedState) {
-      this.rootStore.savedStore.loadSavedState(normalizedContextItem.uri);
-    }
+    this.loadSavedState();
     this.loadInitialItems(normalizedContextItem.uri);
   }
 
@@ -166,24 +206,31 @@ class TracklistUiState {
       return;
     }
 
+    if (this._bgLoadAbort) {
+      this._bgLoadAbort.abort = true;
+    }
+    const abortToken = { abort: false };
+    this._bgLoadAbort = abortToken;
+
     this._isLoading = true;
 
     try {
       if (this.isCollectionUri(uri)) {
-        await this.loadLikedSongs();
+        await this.loadLikedSongs(abortToken);
       } else if (this.isShowUri(uri)) {
-        await this.loadPodcastEpisodes(uri);
+        await this.loadPodcastEpisodes(uri, abortToken);
       } else if (this.isAlbumUri(uri)) {
-        await this.loadAlbumTracks(uri);
+        await this.loadAlbumTracks(uri, abortToken);
       } else if (this.isPlaylistUri(uri)) {
-        await this.loadPlaylistTracks(uri);
+        await this.loadPlaylistTracks(uri, abortToken);
       } else if (this.isArtistUri(uri)) {
-        await this.loadArtistTopTracks(uri);
+        await this.loadArtistTopTracks(uri, abortToken);
       }
     } catch (error) {
       console.error("Error loading tracklist items:", error);
     }
 
+    if (abortToken.abort) return;
     runInAction(() => {
       this._isLoading = false;
       this.updateSelectedItem(this.initiallySelectedItem, false);
@@ -206,14 +253,8 @@ class TracklistUiState {
     }));
   }
 
-  async loadAlbumTracks(albumUri: string) {
+  async loadAlbumTracks(albumUri: string, abortToken: AbortFlag) {
     const albumId = albumUri.replace("spotify:album:", "");
-
-    if (this._bgLoadAbort) {
-      this._bgLoadAbort.abort = true;
-    }
-    const abortToken = { abort: false };
-    this._bgLoadAbort = abortToken;
 
     try {
       /** @type {SpotifyAlbumTracksRequest} */
@@ -303,6 +344,7 @@ class TracklistUiState {
       }
     }
 
+    if (abortToken.abort) return;
     runInAction(() => {
       this._loadingMore = false;
     });
@@ -333,16 +375,11 @@ class TracklistUiState {
       });
   }
 
-  async loadLikedSongs() {
-    if (this._bgLoadAbort) {
-      this._bgLoadAbort.abort = true;
-    }
-    const abortToken = { abort: false };
-    this._bgLoadAbort = abortToken;
-
+  async loadLikedSongs(abortToken: AbortFlag) {
     try {
       /** @type {SpotifyMeTracksRequest} */
       const params = {
+        mockingbird: true,
         limit: INITIAL_FETCH_SIZE,
         offset: 0,
       };
@@ -390,6 +427,7 @@ class TracklistUiState {
       try {
         /** @type {SpotifyMeTracksRequest} */
         const params = {
+          mockingbird: true,
           limit: BACKGROUND_FETCH_SIZE,
           offset,
         };
@@ -425,47 +463,51 @@ class TracklistUiState {
       }
     }
 
+    if (abortToken.abort) return;
     runInAction(() => {
       this._loadingMore = false;
     });
   }
 
-  _parsePlaylistItems(
-    items: RawTrack[],
+  _parsePlaylistPage(
+    data: PageResult<RawTrack | null> | null,
     playlistImage: string | null,
-  ): TracklistItem[] {
-    return (Array.isArray(items) ? items : [])
-      .filter((item) => item.track || item.uri)
-      .map((rawItem) => {
-        const track = rawItem.track || rawItem;
-        const trackImage =
-          track.image_url ||
-          track.album?.image_url ||
-          getThumbnailImageUrl(track.album?.images);
-        return {
-          uri: track.uri ?? "",
-          title: track.name ?? "",
-          subtitle:
-            track.artists?.map((artist) => artist.name).join(", ") || "",
-          image_id: trackImage || playlistImage,
-          metadata: {
-            duration_ms: track.duration_ms,
-            explicit: track.explicit,
-            album: track.album?.name,
-          },
-          available_offline: false,
-        };
-      });
+    cursor?: PlaylistCursor,
+  ) {
+    const { nextOffset, total, firstPosition } = playlistPageBounds(
+      data,
+      cursor,
+    );
+    let nextPosition = firstPosition;
+    const tracks = pageItems(data).flatMap<TracklistItem>((rawItem) => {
+      const track = rawItem?.track ?? rawItem;
+      const playlistPosition =
+        track?.is_playable === false ? undefined : nextPosition;
+      if (playlistPosition !== undefined) nextPosition = playlistPosition + 1;
+      if (!track?.uri) return [];
+      const trackImage =
+        track.image_url ||
+        track.album?.image_url ||
+        getThumbnailImageUrl(track.album?.images);
+      return {
+        uri: track.uri,
+        playlistPosition,
+        title: track.name ?? "",
+        subtitle: track.artists?.map((artist) => artist.name).join(", ") || "",
+        image_id: trackImage || playlistImage,
+        metadata: {
+          duration_ms: track.duration_ms,
+          explicit: track.explicit,
+          album: track.album?.name,
+        },
+        available_offline: false,
+      };
+    });
+    return { tracks, cursor: { offset: nextOffset, total, nextPosition } };
   }
 
-  async loadPlaylistTracks(playlistUri: string) {
+  async loadPlaylistTracks(playlistUri: string, abortToken: AbortFlag) {
     const playlistId = playlistUri.replace("spotify:playlist:", "");
-
-    if (this._bgLoadAbort) {
-      this._bgLoadAbort.abort = true;
-    }
-    const abortToken = { abort: false };
-    this._bgLoadAbort = abortToken;
 
     try {
       const [data, playlistInfo] = await Promise.allSettled([
@@ -491,23 +533,24 @@ class TracklistUiState {
       const result = data.status === "fulfilled" ? data.value : null;
       const info =
         playlistInfo.status === "fulfilled" ? playlistInfo.value : null;
-      const items = pageItems(result);
-      const total = pageTotal(result) || 0;
       const playlistImage =
         info?.image_url || getThumbnailImageUrl(info?.images) || null;
 
-      const parsed = this._parsePlaylistItems(items, playlistImage);
+      const { tracks, cursor } = this._parsePlaylistPage(result, playlistImage);
 
       runInAction(() => {
-        this.tracksData = parsed;
-        this.totalTracksInContext = total;
+        this.tracksData = tracks;
+        this.totalTracksInContext = cursor.total;
       });
 
-      if (total > parsed.length && !abortToken.abort) {
+      if (
+        cursor.offset > 0 &&
+        cursor.offset < cursor.total &&
+        !abortToken.abort
+      ) {
         this._backgroundLoadPlaylist(
           playlistId,
-          parsed.length,
-          total,
+          cursor,
           playlistImage,
           abortToken,
         );
@@ -519,17 +562,14 @@ class TracklistUiState {
 
   async _backgroundLoadPlaylist(
     playlistId: string,
-    loadedCount: number,
-    total: number,
+    cursor: PlaylistCursor,
     playlistImage: string | null,
     abortToken: AbortFlag,
   ) {
     runInAction(() => {
       this._loadingMore = true;
     });
-    let offset = loadedCount;
-
-    while (offset < total && !abortToken.abort) {
+    while (cursor.offset < cursor.total && !abortToken.abort) {
       await new Promise((r) => setTimeout(r, BACKGROUND_FETCH_DELAY));
       if (abortToken.abort) break;
 
@@ -538,7 +578,7 @@ class TracklistUiState {
         const params = {
           contentId: playlistId,
           limit: BACKGROUND_FETCH_SIZE,
-          offset,
+          offset: cursor.offset,
           mockingbird: true,
         };
         const data = await sendNocturneWsRequest<PageResult<RawTrack>>(
@@ -551,19 +591,17 @@ class TracklistUiState {
 
         if (abortToken.abort) break;
 
-        const items = pageItems(data);
-        if (items.length === 0) break;
-
-        const parsed = this._parsePlaylistItems(items, playlistImage);
-        const existingUris = new Set(this.tracksData.map((t) => t.uri));
-        const newTracks = parsed.filter((t) => !existingUris.has(t.uri));
+        const page = this._parsePlaylistPage(data, playlistImage, cursor);
+        if (page.cursor.offset <= cursor.offset) break;
+        cursor = page.cursor;
 
         runInAction(() => {
-          this.tracksData = [...this.tracksData, ...newTracks];
+          this.tracksData.push(...page.tracks);
+          this.totalTracksInContext = cursor.total;
+          if (!this.selectedItem) {
+            this.updateSelectedItem(this.initiallySelectedItem, false);
+          }
         });
-
-        offset += items.length;
-        if (!pageNext(data) && items.length < BACKGROUND_FETCH_SIZE) break;
       } catch (error) {
         console.warn(
           "Background playlist load error, stopping:",
@@ -573,12 +611,13 @@ class TracklistUiState {
       }
     }
 
+    if (abortToken.abort) return;
     runInAction(() => {
       this._loadingMore = false;
     });
   }
 
-  async loadArtistTopTracks(artistUri: string) {
+  async loadArtistTopTracks(artistUri: string, abortToken: AbortFlag) {
     const artistId = artistUri.replace("spotify:artist:", "");
 
     try {
@@ -598,6 +637,7 @@ class TracklistUiState {
         ),
       ]);
 
+      if (abortToken.abort) return;
       const data =
         tracksResult.status === "fulfilled" ? tracksResult.value : null;
       const artistInfo =
@@ -631,6 +671,7 @@ class TracklistUiState {
           return [uri, album] as const;
         }),
       );
+      if (abortToken.abort) return;
       const albumFallbacks = new Map<
         string,
         SpotifyAlbum & { image_url?: string }
@@ -695,14 +736,8 @@ class TracklistUiState {
     }));
   }
 
-  async loadPodcastEpisodes(showUri: string) {
+  async loadPodcastEpisodes(showUri: string, abortToken: AbortFlag) {
     const showId = showUri.replace("spotify:show:", "");
-
-    if (this._bgLoadAbort) {
-      this._bgLoadAbort.abort = true;
-    }
-    const abortToken = { abort: false };
-    this._bgLoadAbort = abortToken;
 
     try {
       /** @type {SpotifyShowEpisodesRequest} */
@@ -792,6 +827,7 @@ class TracklistUiState {
       }
     }
 
+    if (abortToken.abort) return;
     runInAction(() => {
       this._loadingMore = false;
     });
@@ -1055,7 +1091,7 @@ class TracklistUiState {
 
   getIndexOfItem(item: TracklistItem | undefined) {
     if (!item) return -1;
-    return this.tracksList.findIndex((trackItem) => trackItem.uri === item.uri);
+    return this.tracksList.indexOf(item);
   }
 
   updateSelectedItem(item: TracklistItem | undefined, animate = true) {
@@ -1067,6 +1103,7 @@ class TracklistUiState {
 
   handleDraggedToIndex = action((newIndex: number) => {
     if (newIndex >= 0 && newIndex < this.tracksList.length) {
+      this.rootStore.viewStore.resetNpvTimeout();
       this.updateSelectedItem(this.tracksList[newIndex], false);
     }
   });
@@ -1078,7 +1115,13 @@ class TracklistUiState {
       this.updateSelectedItem(item, false);
 
       if (this.playTrack) {
-        this.playTrack(item.uri, this.contextUri);
+        this.playTrack(
+          item.uri,
+          this.contextUri,
+          null,
+          null,
+          item.playlistPosition,
+        );
 
         if (this.rootStore.viewStore && this.rootStore.viewStore.showNpv) {
           setTimeout(() => {
@@ -1143,32 +1186,41 @@ class TracklistUiState {
   logRemoveLike() {}
 
   get shouldShowHeart() {
-    return (
-      !this.isCollectionUri(this.contextUri) &&
-      !this.isStationUri(this.contextUri)
-    );
+    return this.isLiked !== undefined;
   }
 
-  get isLiked() {
-    return (
-      this.rootStore.savedStore &&
-      this.rootStore.savedStore.isSaved &&
-      this.rootStore.savedStore.isSaved(this.contextUri)
+  async loadSavedState() {
+    const context = this.contextItem;
+    const target = normalizeSpotifyContext(context.uri);
+    if (!target || target.contentType === "liked-songs") return;
+    const liked = await this.rootStore.spotifyControls?.checkIsTrackLiked?.(
+      target.uri,
     );
+    runInAction(() => {
+      if (this.contextItem === context) this.isLiked = liked;
+    });
   }
 
-  setIsSaved = action((isSaved: boolean) => {
-    if (this.contextType === "album" || this.contextType === "playlist") {
-      if (this.likeAlbumOrPlaylist) {
-        this.likeAlbumOrPlaylist(this.contextUri, isSaved);
-      }
-    } else if (
-      this.rootStore.savedStore &&
-      this.rootStore.savedStore.setSaved
-    ) {
-      this.rootStore.savedStore.setSaved(this.contextUri, isSaved);
+  async setIsSaved(isSaved: boolean) {
+    if (!this.shouldShowHeart || this._saving || this.isLiked === isSaved)
+      return;
+    const context = this.contextItem;
+    const controls = this.rootStore.spotifyControls;
+    const change = isSaved ? controls?.likeTrack : controls?.unlikeTrack;
+    if (!change) return;
+
+    this._saving = true;
+    try {
+      const succeeded = await change(context.uri);
+      runInAction(() => {
+        if (succeeded && this.contextItem === context) this.isLiked = isSaved;
+      });
+    } finally {
+      runInAction(() => {
+        if (this.contextItem === context) this._saving = false;
+      });
     }
-  });
+  }
 
   isCollectionUri(uri: string | null | undefined) {
     return uri && uri.includes(":collection");

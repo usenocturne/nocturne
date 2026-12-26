@@ -88,7 +88,7 @@ fn parse_args() -> Result<Args> {
 
 fn print_help() {
     println!(
-        "nocturne-codegen\n\nUSAGE:\n    cargo run -p nocturne-codegen --bin codegen -- [--mirror] [--check]\n\nFLAGS:\n    --mirror    Also write Swift/Kotlin into sibling nocturne-app generated trees\n    --check     Compare generated output against existing files and fail on drift\n\nPATHS:\n    Local output: crates/shared/generated/{{rust,ts,swift,kotlin}} and crates/iap2/src/csm/generated.rs\n    Mirror output defaults to ../nocturne-app/... from this repo. Override with {IOS_MIRROR_ENV} and {ANDROID_MIRROR_ENV}."
+        "nocturne-codegen\n\nUSAGE:\n    cargo run -p nocturne-codegen --bin codegen -- [--mirror] [--check]\n\nFLAGS:\n    --mirror    Also write Swift/Kotlin into nocturne-app generated trees\n    --check     Compare generated output against existing files and fail on drift\n\nPATHS:\n    Local output: crates/shared/generated/{{rust,ts,swift,kotlin}} and crates/iap2/src/csm/generated.rs\n    Mirror output uses ./nocturne-app if present, otherwise ../nocturne-app. Override with {IOS_MIRROR_ENV} and {ANDROID_MIRROR_ENV}."
     );
 }
 
@@ -102,9 +102,7 @@ fn workspace_root() -> Result<PathBuf> {
 impl OutputPaths {
     fn resolve(workspace: &Path) -> Result<Self> {
         let local = workspace.join(LOCAL_GENERATED);
-        let sibling_root = workspace
-            .parent()
-            .context("workspace has parent for mirror defaults")?;
+        let app_root = default_app_root(workspace)?;
         Ok(Self {
             rust: local.join("rust"),
             iap2_csm: workspace.join(IAP2_CSM_OUTPUT),
@@ -114,15 +112,26 @@ impl OutputPaths {
             ios_mirror: env_path(
                 workspace,
                 IOS_MIRROR_ENV,
-                sibling_root.join("nocturne-app/ios/Sources/Nocturne/Generated"),
+                app_root.join("ios/Sources/Nocturne/Generated"),
             ),
             android_mirror: env_path(
                 workspace,
                 ANDROID_MIRROR_ENV,
-                sibling_root.join("nocturne-app/android/app/src/main/kotlin/generated"),
+                app_root.join("android/app/src/main/kotlin/generated"),
             ),
         })
     }
+}
+
+fn default_app_root(workspace: &Path) -> Result<PathBuf> {
+    let nested = workspace.join("nocturne-app");
+    if nested.is_dir() {
+        return Ok(nested);
+    }
+    Ok(workspace
+        .parent()
+        .context("workspace has parent for mirror defaults")?
+        .join("nocturne-app"))
 }
 
 fn env_path(workspace: &Path, key: &str, default: PathBuf) -> PathBuf {
@@ -371,4 +380,37 @@ fn has_generated_extension(path: &Path, extension: &str) -> bool {
             .is_some_and(|name| name.ends_with(".d.ts"));
     }
     path.extension().and_then(OsStr::to_str) == Some(extension)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mirror_prefers_nested_checkout_over_sibling() {
+        let root = env::temp_dir().join(format!("nocturne-mirror-{}", std::process::id()));
+        let workspace = root.join("workspace");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(root.join("nocturne-app")).unwrap();
+        fs::create_dir(&workspace).unwrap();
+        let sibling = default_app_root(&workspace).unwrap();
+        fs::create_dir(workspace.join("nocturne-app")).unwrap();
+        let nested = default_app_root(&workspace).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(sibling, root.join("nocturne-app"));
+        assert_eq!(nested, workspace.join("nocturne-app"));
+    }
+
+    #[test]
+    fn inventory_rejects_invalid_schema_with_path() {
+        let root = env::temp_dir().join(format!("nocturne-invalid-schema-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("invalid.rs"), "enum Broken {").unwrap();
+        let result = inventory(&root.to_string_lossy());
+        fs::remove_dir_all(root).unwrap();
+
+        let error = result.err().expect("invalid source should stop codegen");
+        assert!(error.to_string().contains("invalid.rs"));
+    }
 }

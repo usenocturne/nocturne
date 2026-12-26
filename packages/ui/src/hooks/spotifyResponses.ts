@@ -10,6 +10,7 @@ import type {
   SpotifyShowEntry,
   SpotifyTrack,
 } from "../types";
+import { connectVolumePercent } from "./mediaPayload";
 
 export interface SpotifyTrackEntry extends SpotifyTrack {
   track?: SpotifyTrack | null;
@@ -100,9 +101,12 @@ export function normalizeSpotifyDevices(
         is_private_session: device.is_private_session === true,
         is_restricted: device.is_restricted === true,
         volume_percent:
-          typeof device.volume_percent === "number"
+          typeof device.volume_percent === "number" &&
+          Number.isFinite(device.volume_percent) &&
+          device.volume_percent >= 0 &&
+          device.volume_percent <= 100
             ? device.volume_percent
-            : null,
+            : connectVolumePercent(device),
         connected: device.connected === true,
         address:
           typeof device.address === "string" ? device.address : undefined,

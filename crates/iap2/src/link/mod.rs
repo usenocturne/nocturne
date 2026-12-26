@@ -516,8 +516,17 @@ async fn sleep_until_or_pending(deadline: Option<Instant>) {
 }
 
 fn drain_detect_or_link_start(buf: &mut BytesMut, codec: &LinkCodec) -> bool {
-    let drained_any = drain_detect_markers(buf, codec);
-    drained_any || (buf.len() >= 2 && buf[0..2] == LINK_MAGIC)
+    use bytes::Buf;
+    while !buf.is_empty() {
+        if buf.starts_with(&LINK_MAGIC) || drain_detect_markers(buf, codec) {
+            return true;
+        }
+        if DETECT_MARKER.starts_with(buf) || LINK_MAGIC.starts_with(buf) {
+            break;
+        }
+        buf.advance(1);
+    }
+    false
 }
 
 fn drain_detect_markers(buf: &mut BytesMut, _codec: &LinkCodec) -> bool {
@@ -578,8 +587,28 @@ fn tap_detect(codec: &LinkCodec, direction: FrameTapDirection) {
 
 #[cfg(test)]
 mod tests {
-    use super::READ_CAPACITY;
-    use crate::frame::Lsp;
+    use super::{drain_detect_or_link_start, READ_CAPACITY};
+    use crate::frame::{LinkCodec, Lsp, DETECT_MARKER, LINK_MAGIC};
+    use bytes::BytesMut;
+
+    #[test]
+    fn detect_resyncs_past_noise_without_consuming_split_markers_or_packets() {
+        let codec = LinkCodec::new();
+        for prefix in [DETECT_MARKER.as_slice(), LINK_MAGIC.as_slice()] {
+            for split in 1..prefix.len() {
+                let mut buf = BytesMut::from(&[0x42, 0xff, 0x55, 0x01][..]);
+                buf.extend_from_slice(&prefix[..split]);
+                assert!(!drain_detect_or_link_start(&mut buf, &codec));
+                buf.extend_from_slice(&prefix[split..]);
+                assert!(drain_detect_or_link_start(&mut buf, &codec));
+                if prefix == LINK_MAGIC {
+                    assert_eq!(buf.as_ref(), LINK_MAGIC);
+                } else {
+                    assert!(buf.is_empty());
+                }
+            }
+        }
+    }
 
     #[test]
     fn read_buffer_holds_four_default_maximum_frames() {

@@ -4,7 +4,6 @@ import {
   normalizeImageUrl,
   useSpotifyPlayerState,
 } from "./useSpotifyPlayerState";
-import { useSpotifyPlayerControls } from "./useSpotifyPlayerControls";
 import { useSpotifyWebSocket } from "./useSpotifyWebSocket";
 import { useImageLoader } from "./useImageLoader";
 import { getCachedTimezone } from "./useCurrentTime";
@@ -382,7 +381,6 @@ export function useSpotifyData(
     playerEventSequence,
   } = useSpotifyPlayerState();
 
-  const playerControls = useSpotifyPlayerControls(currentPlayback);
   const { loadImage, getImageSize } = useImageLoader();
 
   const {
@@ -1400,54 +1398,17 @@ export function useSpotifyData(
       }
 
       if (!isCollectionSection(section)) return;
-      const shouldLoad = shouldStartLoading();
-      if (shouldLoad) {
-        const loadMore = async () => {
-          const sectionMap = SECTION_MAP;
-
-          const currentMappedSection = sectionMap[activeSection];
-          if (currentMappedSection !== section) {
-            return;
-          }
-
-          const result = await loadMoreForSection(section);
-          if (Array.isArray(result) && result.length > 0) {
-            const currentOffset =
-              section === "playlists"
-                ? lastOffsets.userPlaylists
-                : section === "artists"
-                  ? offsetRefs.current.topArtists
-                  : section === "liked"
-                    ? lastOffsets.likedSongs
-                    : lastOffsets.userShows;
-
-            const nextOffset = currentOffset + 5;
-            const tokenKey =
-              section === "playlists"
-                ? "userPlaylists"
-                : section === "artists"
-                  ? "topArtists"
-                  : section === "liked"
-                    ? "likedSongs"
-                    : "userShows";
-
-            if (nextOffset < 50 && nextTokens[tokenKey]) {
-              sectionTimeoutRefs.current[section] = setTimeout(() => {
-                const stillOnSameSection =
-                  sectionMap[activeSection] === section;
-                if (stillOnSameSection) {
-                  loadMore();
-                }
-              }, 3000);
-            }
-          }
-        };
-
-        sectionTimeoutRefs.current[section] = setTimeout(
-          () => loadMore(),
-          3000,
-        );
+      if (SECTION_MAP[activeSection] !== section || !shouldStartLoading()) {
+        return;
       }
+      const pending = sectionTimeoutRefs.current[section];
+      if (pending) clearTimeout(pending);
+      sectionTimeoutRefs.current[section] = setTimeout(() => {
+        sectionTimeoutRefs.current[section] = null;
+        void loadMoreForSection(section).catch((error) => {
+          console.error("Error loading more items for", section, error);
+        });
+      }, 3000);
     },
     [
       sectionsAccessed,
@@ -1462,12 +1423,14 @@ export function useSpotifyData(
   useEffect(() => {
     if (!activeSection || !initialDataLoaded) return;
 
-    const sectionMap = SECTION_MAP;
-
-    const mappedSection = sectionMap[activeSection];
-    if (mappedSection) {
-      handleSectionAccess(mappedSection);
-    }
+    const section = SECTION_MAP[activeSection];
+    if (!section) return;
+    void handleSectionAccess(section);
+    return () => {
+      const pending = sectionTimeoutRefs.current[section];
+      if (pending) clearTimeout(pending);
+      sectionTimeoutRefs.current[section] = null;
+    };
   }, [activeSection, initialDataLoaded, handleSectionAccess]);
 
   const loadInitialData = useCallback(
@@ -1747,6 +1710,14 @@ export function useSpotifyData(
       return true;
     } catch (error) {
       console.error("Error refreshing data:", error);
+      setIsLoading((prev) => ({
+        ...prev,
+        userPlaylists: false,
+        topArtists: false,
+        likedSongs: false,
+        radioMixes: false,
+        userShows: false,
+      }));
       return false;
     } finally {
       dataFetchingInProgressRef.current = false;
@@ -1821,7 +1792,6 @@ export function useSpotifyData(
     refreshPlaybackState,
     isReceivingNowPlayingUpdates,
     playerEventSequence,
-    playerControls,
     recentAlbums,
     userPlaylists,
     topArtists,

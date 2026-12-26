@@ -45,12 +45,14 @@ const GLYPHS: Record<ManeuverDirection, ComponentType<IconProps>> = {
 
 /** Classify a Maps instruction string into a maneuver direction. */
 export const maneuverDirection = (instruction: string): ManeuverDirection => {
-  const s = instruction.toLowerCase();
-  if (s.includes("u-turn") || s.includes("u turn") || s.includes("make a u")) {
+  const [maneuver] = instruction
+    .toLowerCase()
+    .split(/\b(?:onto|towards?)\b/, 1);
+  if (/\b(?:u[- ]turn|make a u)\b/.test(maneuver)) {
     return "uturn";
   }
-  if (s.includes("left")) return "left";
-  if (s.includes("right")) return "right";
+  if (/\bleft\b/.test(maneuver)) return "left";
+  if (/\bright\b/.test(maneuver)) return "right";
   return "straight";
 };
 

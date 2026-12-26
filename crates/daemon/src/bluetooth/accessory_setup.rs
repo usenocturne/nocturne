@@ -2,7 +2,7 @@
 //!
 //! The iOS app's "Set up accessory" picker discovers the Car Thing through a
 //! BLE advertisement, pairs the LE link inside the picker, then bridges the
-//! classic (BR/EDR) transport that carries iAP2. Three pieces make that work:
+//! classic (BR/EDR) transport that carries iAP2. Two pieces make that work:
 //!
 //! - A connectable LE advertisement carrying the bootstrap service UUID as
 //!   service data — not a service-UUID list; AccessorySetupKit and
@@ -18,10 +18,6 @@
 //!   iOS reads it during setup, which forces SMP pairing on an unbonded link
 //!   and later reads the full device serial to correlate the authorized BLE
 //!   accessory with its ExternalAccessory connection.
-//! - A classic-discoverability re-arm on every read of that characteristic:
-//!   BlueZ's DiscoverableTimeout has usually lapsed by the time a user
-//!   pairs, and iOS needs the BR/EDR side discoverable to complete
-//!   transport bridging.
 //!
 //! The UUIDs and the service-data payload are pinned by the shipped iOS app
 //! (`AccessorySetupService.swift` and `NSAccessorySetupBluetoothServices` in
@@ -45,11 +41,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
+use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use super::hci;
+use super::{hci, GenericConnection, Iap2Connection, PhoneSlot};
 
 pub const ACCESSORY_SETUP_SERVICE: Uuid = Uuid::from_u128(0xc0afc129_0068_48df_a60e_d1fedffed3cd);
 pub const ACCESSORY_SETUP_CHARACTERISTIC: Uuid =
@@ -89,13 +86,37 @@ pub struct AccessorySetupBootstrap {
     advertising_task: Option<JoinHandle<()>>,
 }
 
+pub(super) struct ReconnectAdvertising {
+    pub slot: Arc<Mutex<PhoneSlot>>,
+    pub iap2: Arc<Mutex<Vec<Iap2Connection>>>,
+    pub spp: Arc<Mutex<Vec<GenericConnection>>>,
+}
+
+impl ReconnectAdvertising {
+    async fn allowed(&self) -> bool {
+        if !self.spp.lock().await.is_empty() {
+            return false;
+        }
+        let slot = self.slot.lock().await;
+        if slot.disconnected.is_empty() {
+            return true;
+        }
+        for connection in self.iap2.lock().await.iter() {
+            if !slot.disconnected.contains(&connection.address()) && connection.is_running().await {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 impl AccessorySetupBootstrap {
-    pub async fn register(
+    pub(super) async fn register(
         adapter: &Adapter,
+        reconnect: ReconnectAdvertising,
         device_name: &str,
         device_serial: &str,
     ) -> anyhow::Result<Self> {
-        let read_adapter = adapter.clone();
         let read_identity = device_serial.as_bytes().to_vec();
         let app = Application {
             services: vec![Service {
@@ -107,14 +128,12 @@ impl AccessorySetupBootstrap {
                         read: true,
                         encrypt_read: true,
                         fun: Box::new(move |req| {
-                            let adapter = read_adapter.clone();
                             let identity = read_identity.clone();
                             async move {
                                 info!(
                                     address = %req.device_address,
                                     "AccessorySetupKit pairing characteristic read"
                                 );
-                                rearm_classic_discovery(&adapter).await;
                                 Ok(identity)
                             }
                             .boxed()
@@ -133,6 +152,7 @@ impl AccessorySetupBootstrap {
         let shutdown = CancellationToken::new();
         let advertising_task = tokio::spawn(run_advertising_controller(
             adapter.clone(),
+            reconnect,
             device_name.to_string(),
             events,
             publisher,
@@ -471,6 +491,7 @@ async fn stop_with_fail_closed_owner(
 
 async fn run_advertising_controller(
     adapter: Adapter,
+    reconnect: ReconnectAdvertising,
     device_name: String,
     mut events: AdapterEventStream,
     publisher: AdvertisingPublisher,
@@ -495,7 +516,7 @@ async fn run_advertising_controller(
             return;
         }
 
-        let retry = match advertising_required(&adapter).await {
+        let retry = match advertising_required(&adapter, &reconnect).await {
             Ok(true) if !advertising => {
                 let register_result = match publisher.as_ref() {
                     Some(active_publisher) => {
@@ -506,7 +527,7 @@ async fn run_advertising_controller(
                     None => return,
                 };
                 match register_result {
-                    Ok(()) => match advertising_required(&adapter).await {
+                    Ok(()) => match advertising_required(&adapter, &reconnect).await {
                         Ok(true) => {
                             advertising = true;
                             retry_delay = ADV_RETRY_INITIAL_DELAY;
@@ -709,12 +730,15 @@ async fn run_advertising_controller(
     }
 }
 
-async fn advertising_required(adapter: &Adapter) -> anyhow::Result<bool> {
+async fn advertising_required(
+    adapter: &Adapter,
+    reconnect: &ReconnectAdvertising,
+) -> anyhow::Result<bool> {
     let powered = adapter.is_powered().await?;
     let le_acl_active = powered && hci::any_le_acl_connected(adapter)?;
     let discoverable = powered && adapter.is_discoverable().await?;
     let mut has_bonded_peer = false;
-    if powered && !le_acl_active && !discoverable {
+    if powered && !le_acl_active && !discoverable && reconnect.allowed().await {
         for address in adapter.device_addresses().await? {
             let device = adapter.device(address)?;
             if device.is_paired().await.unwrap_or(false) {
@@ -740,26 +764,33 @@ fn should_advertise(
     powered && (discoverable || (!le_acl_active && has_bonded_peer))
 }
 
-/// iOS pages and inquiry-scans the BR/EDR side right after the LE pairing it
-/// performs in the accessory picker; BlueZ's DiscoverableTimeout has usually
-/// expired by then, so flip discoverable back on for the bridging window.
-async fn rearm_classic_discovery(adapter: &Adapter) {
-    match adapter.set_discoverable(true).await {
-        Ok(()) => {
-            info!("Classic Bluetooth discovery re-armed for AccessorySetupKit transport setup")
-        }
-        Err(e) => {
-            warn!(
-                error = %e,
-                "Failed to re-arm Classic Bluetooth discovery after AccessorySetupKit pairing"
-            )
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn reconnect_advertising_respects_disconnect_and_spp_ownership() {
+        let peer = bluer::Address([1, 2, 3, 4, 5, 6]);
+        let reconnect = ReconnectAdvertising {
+            slot: Arc::default(),
+            iap2: Arc::default(),
+            spp: Arc::default(),
+        };
+        assert!(reconnect.allowed().await);
+        reconnect.slot.lock().await.disconnect(peer);
+        assert!(!reconnect.allowed().await);
+        reconnect.slot.lock().await.pick(peer, false);
+        assert!(reconnect.allowed().await);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        reconnect.spp.lock().await.push(GenericConnection {
+            connection_id: "active".into(),
+            device_address: peer,
+            tx,
+        });
+        assert!(!reconnect.allowed().await);
+        reconnect.spp.lock().await.clear();
+        assert!(reconnect.allowed().await);
+    }
 
     #[test]
     fn advertisement_preserves_picker_contract_without_overriding_adapter_state() {

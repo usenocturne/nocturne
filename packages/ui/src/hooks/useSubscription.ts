@@ -1,6 +1,9 @@
 import { useEffect, useState } from "react";
 import {
+  getAppReadyState,
   getAppSubscribedState,
+  getPhoneSession,
+  subscribeAppReadyState,
   subscribeAppSubscribedState,
 } from "./useNocturned";
 
@@ -29,6 +32,25 @@ export const hasStrictNocturnePlusAccess = ({
   if (subscribed !== true || typeof status !== "string") return false;
   return NOCTURNE_PLUS_SUBSCRIPTION_STATUSES.has(status.trim().toLowerCase());
 };
+
+export function subscribePhonePresentation(
+  enabled: boolean,
+  notify: (allowed: boolean) => void,
+) {
+  const sync = () =>
+    notify(
+      enabled &&
+        getAppReadyState().ready &&
+        getPhoneSession() !== null &&
+        hasStrictNocturnePlusAccess(getAppSubscribedState()),
+    );
+  const removeReady = subscribeAppReadyState(sync);
+  const removeGrants = subscribeAppSubscribedState(sync);
+  return () => {
+    removeReady();
+    removeGrants();
+  };
+}
 
 export function useSubscription() {
   const [state, setState] = useState(() => getAppSubscribedState());

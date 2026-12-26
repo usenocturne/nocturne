@@ -2,6 +2,7 @@ import { useEffect, useRef } from "react";
 import { useNotifications } from "../../../contexts/NotificationContext";
 import { useSettings } from "../../../contexts/SettingsContext";
 import { addGlobalWsListener } from "../../../hooks/useNocturned";
+import { subscribePhonePresentation } from "../../../hooks/useSubscription";
 import type { WsMessage } from "../../../types";
 import {
   createNavNotificationController,
@@ -45,7 +46,9 @@ const NavNotificationBridge = () => {
   }, [addNotification, removeNotification]);
 
   useEffect(() => {
-    controllerRef.current?.setPresentationEnabled(showNativeNotifications);
+    return subscribePhonePresentation(showNativeNotifications, (enabled) =>
+      controllerRef.current?.setPresentationEnabled(enabled),
+    );
   }, [showNativeNotifications]);
 
   return null;

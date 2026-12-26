@@ -91,6 +91,7 @@ async fn persist_and_notify(event_tx: &broadcast::Sender<WakeWordEvent>, muted: 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WakeWordPauseState {
     user_muted: bool,
+    session_locked: bool,
     recording_suppressed: bool,
 }
 
@@ -98,12 +99,17 @@ impl WakeWordPauseState {
     fn new(user_muted: bool) -> Self {
         Self {
             user_muted,
+            session_locked: false,
             recording_suppressed: false,
         }
     }
 
+    fn reader_disabled(self) -> bool {
+        self.user_muted || self.session_locked
+    }
+
     fn is_paused(self) -> bool {
-        self.user_muted || self.recording_suppressed
+        self.reader_disabled() || self.recording_suppressed
     }
 
     fn pause(&mut self, persist: bool) -> Option<bool> {
@@ -141,6 +147,7 @@ pub enum WakeWordCommand {
     Resume {
         persist: bool,
     },
+    SessionLocked(bool),
     RejectDetection,
 }
 
@@ -257,7 +264,7 @@ impl WakeWordDetector {
         let mut classification_window = 0u64;
 
         loop {
-            if pause_state.user_muted {
+            if pause_state.reader_disabled() {
                 if let Some(mut active_child) = child.take() {
                     let _ = stop_child(&mut active_child).await;
                 }
@@ -284,7 +291,7 @@ impl WakeWordDetector {
                             if let Some(muted) = pause_state.resume(persist) {
                                 persist_and_notify(&self.event_tx, muted).await;
                             }
-                            if !pause_state.user_muted {
+                            if !pause_state.reader_disabled() {
                                 info!("Resuming wake word detection");
                                 break;
                             }
@@ -295,6 +302,12 @@ impl WakeWordDetector {
                             }
                             if let Some(tx) = ack {
                                 let _ = tx.send(());
+                            }
+                        }
+                        Some(WakeWordCommand::SessionLocked(locked)) => {
+                            pause_state.session_locked = locked;
+                            if !pause_state.reader_disabled() {
+                                break;
                             }
                         }
                         Some(WakeWordCommand::RejectDetection) => {
@@ -388,6 +401,10 @@ impl WakeWordDetector {
                             if let Some(muted) = pause_state.resume(persist) {
                                 persist_and_notify(&self.event_tx, muted).await;
                             }
+                            continue;
+                        }
+                        Some(WakeWordCommand::SessionLocked(locked)) => {
+                            pause_state.session_locked = locked;
                             continue;
                         }
                         Some(WakeWordCommand::RejectDetection) => {
@@ -1101,6 +1118,22 @@ mod tests {
         assert_eq!(gate.observe(0.8), None);
         assert_eq!(gate.observe(f32::NAN), None);
         assert_eq!(gate.observe(0.5), None);
+    }
+
+    #[test]
+    fn session_lock_preserves_user_mute_and_recording_suppression() {
+        for muted in [true, false] {
+            let mut state = WakeWordPauseState::new(muted);
+            state.session_locked = true;
+            state.resume(false);
+            assert!(state.reader_disabled());
+            state.pause(false);
+            state.session_locked = false;
+            assert_eq!(state.reader_disabled(), muted);
+            assert!(state.is_paused());
+            state.resume(false);
+            assert_eq!(state.is_paused(), muted);
+        }
     }
 
     #[test]

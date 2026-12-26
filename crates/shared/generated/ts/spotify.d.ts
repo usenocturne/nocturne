@@ -1170,6 +1170,10 @@ export interface SpotifyMeTracksRequest {
    * Page offset. Inventory field `offset` emits as `offset`.
    */
   offset?: number;
+  /**
+   * Include compact album artwork on saved tracks for Mockingbird. Inventory field `mockingbird` emits as `mockingbird`.
+   */
+  mockingbird?: boolean;
 }
 
 /**

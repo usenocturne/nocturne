@@ -1,13 +1,7 @@
 import type { ReactNode } from "react";
 import type { SpotifyPlaybackState } from "../../types";
 import type { CarThingStoreProviderProps } from "./contexts/CarThingStore";
-import React, {
-  useState,
-  useEffect,
-  useRef,
-  useCallback,
-  useLayoutEffect,
-} from "react";
+import React, { useState, useEffect, useLayoutEffect } from "react";
 import {
   CarThingStoreProvider,
   useCarThingStore,
@@ -41,49 +35,38 @@ function usePlaybackPolling(
 ) {
   const [localPlayback, setLocalPlayback] =
     useState<SpotifyPlaybackState | null>(null);
-  const pollingRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const stoppedRef = useRef(false);
-
-  const poll = useCallback(async () => {
-    try {
-      const data = await sendNocturneWsRequest<SpotifyPlaybackState>(
-        "spotify.player.state",
-        {},
-        { timeoutMs: 5000 },
-      );
-      if (data && data.item && !stoppedRef.current) {
-        setLocalPlayback(data);
-      }
-    } catch (error) {
-      console.debug("Mockingbird playback poll failed:", error);
-    }
-    if (!stoppedRef.current) {
-      pollingRef.current = setTimeout(poll, 3000);
-    }
-  }, []);
 
   useEffect(() => {
     if (parentPlayback || !appReady) {
-      stoppedRef.current = true;
-      if (pollingRef.current) {
-        clearTimeout(pollingRef.current);
-        pollingRef.current = null;
-      }
       setLocalPlayback(null);
       return;
     }
 
-    stoppedRef.current = false;
-    pollingRef.current = setTimeout(poll, 1500);
-
-    return () => {
-      stoppedRef.current = true;
-      if (pollingRef.current) {
-        clearTimeout(pollingRef.current);
-        pollingRef.current = null;
+    let stopped = false;
+    const poll = async () => {
+      try {
+        const data = await sendNocturneWsRequest<SpotifyPlaybackState>(
+          "spotify.player.state",
+          {},
+          { timeoutMs: 5000 },
+        );
+        if (data?.item && !stopped) {
+          setLocalPlayback(data);
+        }
+      } catch (error) {
+        console.debug("Mockingbird playback poll failed:", error);
+      }
+      if (!stopped) {
+        timer = setTimeout(poll, 3000);
       }
     };
-  }, [appReady, parentPlayback, poll]);
+
+    let timer = setTimeout(poll, 1500);
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, [appReady, parentPlayback]);
 
   return parentPlayback || localPlayback;
 }

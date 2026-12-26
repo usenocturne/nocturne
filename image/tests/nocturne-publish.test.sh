@@ -62,6 +62,27 @@ printf 'system-zchunk\n' > "${DEPLOY}/nocturne-prod-image-superbird.ext4.zck"
 mkdir -p "${TEST_ROOT}/stage/${VERSION}/bandaid"
 printf 'preserve sibling release\n' > "${TEST_ROOT}/stage/${VERSION}/bandaid/manifest.json"
 
+DELTA_SWU=${DEPLOY}/nocturne-update-prod-delta-superbird.swu
+mv "$DELTA_SWU" "$TEST_ROOT/valid.swu"
+sed 's|nocturne://boot.vfat.zck|nocturne://missing.zck|' "$DELTA/sw-description" > "$TEST_ROOT/sw-description"
+(
+  cd "$DELTA"
+  cp "$TEST_ROOT/sw-description" sw-description
+  bsdtar --format=cpio -cf "$DELTA_SWU" sw-description boot.vfat.zck.zckheader system.img.zck.zckheader
+)
+if NOCTURNE_DEPLOY_DIR=$DEPLOY \
+  NOCTURNE_OTA_IMAGES_DIR=${TEST_ROOT}/published \
+  NOCTURNE_PUBLISH_STAGE=${TEST_ROOT}/stage \
+  NOCTURNE_RELEASE_VERSION=$VERSION \
+  NOCTURNE_DELTA_FROM_VERSIONS='*' \
+  NOCTURNE_SWUPDATE_SIGNING_MODE=development-unsigned \
+  "$PUBLISH" prod > "$TEST_ROOT/missing.log" 2>&1; then
+  echo "publisher accepted a missing range asset" >&2
+  exit 1
+fi
+grep -q 'missing range asset: missing.zck' "$TEST_ROOT/missing.log"
+mv "$TEST_ROOT/valid.swu" "$DELTA_SWU"
+
 NOCTURNE_DEPLOY_DIR=$DEPLOY \
   NOCTURNE_OTA_IMAGES_DIR=${TEST_ROOT}/published \
   NOCTURNE_PUBLISH_STAGE=${TEST_ROOT}/stage \

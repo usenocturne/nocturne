@@ -373,8 +373,7 @@ async fn sweep_stale(transfers_dir: &Path) {
         {
             Ok(modified) => modified
                 .elapsed()
-                .map(|elapsed| elapsed > STALE_AFTER)
-                .unwrap_or(true),
+                .is_ok_and(|elapsed| elapsed > STALE_AFTER),
             Err(err) => {
                 tracing::warn!(?err, path = %meta_path.display(), "failed to inspect OTA transfer meta");
                 true
@@ -641,6 +640,21 @@ mod tests {
             ".partial should be deleted by reaper"
         );
         assert!(!meta_path.exists(), ".meta should be deleted by reaper");
+    }
+
+    #[tokio::test]
+    async fn reaper_keeps_partial_after_clock_rollback() {
+        let temp = tempfile::tempdir().unwrap();
+        let transfer = ChunkedTransfer::new(temp.path().to_path_buf());
+        let hash = sha256_bytes(b"update");
+        transfer.begin("id", 6, &hash).await.unwrap();
+        transfer.write_chunk("id", 0, b"up", false).await.unwrap();
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(300);
+        filetime::set_file_mtime(transfer.meta_path("id"), future.into()).unwrap();
+
+        sweep_stale(temp.path()).await;
+
+        assert_eq!(transfer.begin("id", 6, &hash).await.unwrap(), 2);
     }
 
     #[tokio::test]

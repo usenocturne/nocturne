@@ -1,4 +1,5 @@
 use crate::error::Result;
+use sha2::{Digest, Sha256};
 use std::{
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
@@ -49,16 +50,10 @@ impl ImageCache {
     }
 
     fn get_cache_path(&self, url: &str) -> PathBuf {
-        let mut parts = url.rsplit('/');
-        let last_part = parts.next().unwrap_or(url);
-        let image_id = if url.contains("spotifycdn.com") && last_part.len() <= 3 {
-            // Spotify's localized artwork URLs end in an image ID and a locale.
-            parts.next().unwrap_or(last_part)
-        } else {
-            last_part
-        };
-
-        self.cache_dir.join(image_id)
+        let name = spotify_image_id(url)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("url.{:x}", Sha256::digest(url.as_bytes())));
+        self.cache_dir.join(name)
     }
 
     pub async fn get(&self, url: &str) -> Option<String> {
@@ -178,9 +173,55 @@ impl ImageCache {
     }
 }
 
+fn spotify_image_id(url: &str) -> Option<&str> {
+    let (host, path) = url.strip_prefix("https://")?.split_once("/image/")?;
+    let spotify_host =
+        host == "i.scdn.co" || host == "spotifycdn.com" || host.ends_with(".spotifycdn.com");
+    if !spotify_host || host.contains('/') {
+        return None;
+    }
+
+    let (id, locale) = match path.split_once('/') {
+        Some((id, locale)) => (id, Some(locale)),
+        None => (path, None),
+    };
+    let valid_id = !id.is_empty()
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'));
+    let valid_locale = locale.is_none_or(|locale| {
+        locale
+            .split('-')
+            .all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_alphabetic()))
+    });
+    (valid_id && valid_locale).then_some(id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cache_separates_urls_with_the_same_last_segment() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = ImageCache::with_dir(root.path().to_path_buf());
+        for (first, other) in [
+            (
+                "https://pickasso.spotifycdn.com/image/one/pt-BR",
+                "https://pickasso.spotifycdn.com/image/two/pt-BR",
+            ),
+            ("https://example.org/one/en", "https://example.org/two/en"),
+            (
+                "https://example.org/a/cover.jpg",
+                "https://example.org/b/cover.jpg",
+            ),
+        ] {
+            cache.put(first, "one".into()).await.unwrap();
+            assert_eq!(cache.get(other).await, None);
+            cache.put(other, "two".into()).await.unwrap();
+            assert_eq!(cache.get(first).await.as_deref(), Some("one"));
+        }
+    }
 
     #[tokio::test]
     async fn reads_existing_cache_entries_and_replaces_artwork() {

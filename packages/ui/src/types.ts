@@ -364,7 +364,7 @@ export interface AppReadyState {
 }
 
 export interface AppSubscribedState {
-  subscribed: boolean;
+  subscribed: boolean | null;
   status: string | null;
   hasLifetime: boolean;
   isAdmin: boolean;

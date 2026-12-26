@@ -15,6 +15,7 @@ import {
   subscribeSpotifySkippedState,
 } from "../hooks/useNocturned";
 import RecentsSection from "./home/RecentsSection";
+import { normalizeSpotifyContext } from "../utils/spotifyContext";
 
 const Settings = lazy(() => import("../components/settings/Settings"));
 const DonationQRModal = lazy(
@@ -118,16 +119,13 @@ export default function Home({
   }, [activeSection, setActiveSection]);
 
   const playbackContextUri = currentPlayback?.context?.uri;
-  const playbackContextIsNull = currentPlayback?.context === null;
   const playbackItemArtists = currentPlayback?.item?.artists;
   const currentPlaybackDeviceId = currentPlayback?.device?.id;
 
   const playingStateMap = useMemo(() => {
     const likedSongsPlaying =
-      playbackContextUri?.includes("collection") ||
-      (playbackContextIsNull &&
-        typeof window !== "undefined" &&
-        window.localStorage?.getItem("playingLikedSongs") === "true");
+      normalizeSpotifyContext(playbackContextUri)?.contentType ===
+      "liked-songs";
 
     const playlistId = playbackContextUri?.startsWith("spotify:playlist:")
       ? playbackContextUri.split(":")[2]
@@ -136,13 +134,13 @@ export default function Home({
     const artistIds = new Set(playbackItemArtists?.map((a) => a.id) || []);
 
     return {
-      likedSongs: Boolean(likedSongsPlaying),
+      likedSongs: likedSongsPlaying,
       playlistId,
       artistIds,
       mixUri: playbackContextUri,
       djPlaying: playbackContextUri === DJ_PLAYLIST_URI,
     };
-  }, [playbackContextUri, playbackContextIsNull, playbackItemArtists]);
+  }, [playbackContextUri, playbackItemArtists]);
 
   const handlePlayDJMix = useCallback(
     (deviceId?: string | null) => {

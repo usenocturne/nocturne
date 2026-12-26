@@ -156,17 +156,6 @@ export const CarThingStoreProvider = ({
       { timeoutMs: 5000 },
     ).catch((err) => console.warn("Add to queue failed:", err?.message));
   };
-  rootStore.tracklistStore.tracklistUiState.likeAlbumOrPlaylist = (
-    uri,
-    isLiked,
-  ) => {
-    const id = uri.split(":").pop();
-    if (uri.includes("album:")) {
-      console.log("Album liking not yet implemented");
-    } else if (uri.includes("playlist:")) {
-      console.log("Playlist following not yet implemented");
-    }
-  };
 
   const contextValue = {
     ...rootStore,

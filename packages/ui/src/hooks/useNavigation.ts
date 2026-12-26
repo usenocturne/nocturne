@@ -267,6 +267,24 @@ export function useNavigation({
         return;
       }
 
+      inactivityTimeoutRef.current = setTimeout(() => {
+        const scaledItemIndex = items.findIndex((item) =>
+          item.classList?.contains("scale-105"),
+        );
+
+        if (scaledItemIndex !== -1) {
+          const scaledItem = items[scaledItemIndex];
+          scaledItem.classList.add(
+            "transition-transform",
+            "duration-200",
+            "ease-out",
+          );
+          scaledItem.classList.remove("scale-105");
+        }
+
+        setSelectedIndex(-1);
+      }, inactivityTimeout);
+
       if (selectedIndexRef.current === -1) {
         const scaledItem = items.findIndex(
           (item) =>
@@ -359,26 +377,6 @@ export function useNavigation({
             );
           });
         }
-      }
-
-      if (enableItemSelection) {
-        inactivityTimeoutRef.current = setTimeout(() => {
-          const scaledItemIndex = items.findIndex((item) =>
-            item.classList?.contains("scale-105"),
-          );
-
-          if (scaledItemIndex !== -1) {
-            const scaledItem = items[scaledItemIndex];
-            scaledItem.classList.add(
-              "transition-transform",
-              "duration-200",
-              "ease-out",
-            );
-            scaledItem.classList.remove("scale-105");
-          }
-
-          setSelectedIndex(-1);
-        }, inactivityTimeout);
       }
     },
     [
@@ -597,10 +595,6 @@ export function useNavigation({
 
       if (enableKeyboardNavigation || enableEscapeKey) {
         window.removeEventListener("keydown", handleKeyDown);
-      }
-
-      if (inactivityTimeoutRef.current) {
-        clearTimeout(inactivityTimeoutRef.current);
       }
 
       if (wheelAnimationFrame.current) {

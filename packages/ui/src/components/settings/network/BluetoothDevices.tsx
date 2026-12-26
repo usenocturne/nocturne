@@ -25,9 +25,10 @@ const BluetoothDevices = () => {
   const [showForgetDialog, setShowForgetDialog] = useState(false);
   const [selectedDevice, setSelectedDevice] = useState<string | null>(null);
   const longPressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const buttonPressInProgress = useRef(false);
+  const touchStart = useRef<React.Touch | null>(null);
 
   const clearLongPressTimer = () => {
+    touchStart.current = null;
     if (longPressTimer.current) {
       clearTimeout(longPressTimer.current);
       longPressTimer.current = null;
@@ -66,10 +67,11 @@ const BluetoothDevices = () => {
     }
   };
 
-  const handleCardPress = (device: BluetoothDevice) => {
+  const handleCardPress = (device: BluetoothDevice, touch?: React.Touch) => {
     const address = device.address;
     if (!address) return;
     clearLongPressTimer();
+    touchStart.current = touch ?? null;
     longPressTimer.current = setTimeout(() => {
       longPressTimer.current = null;
       setSelectedDevice(address);
@@ -77,8 +79,17 @@ const BluetoothDevices = () => {
     }, 800);
   };
 
-  const handleCardRelease = () => {
-    clearLongPressTimer();
+  const handleTouchMove = (event: React.TouchEvent) => {
+    const start = touchStart.current;
+    const touch = event.touches[0];
+    if (
+      start &&
+      touch &&
+      Math.hypot(touch.clientX - start.clientX, touch.clientY - start.clientY) >
+        8
+    ) {
+      clearLongPressTimer();
+    }
   };
 
   const handleButtonClick = (
@@ -87,17 +98,12 @@ const BluetoothDevices = () => {
   ) => {
     if (!device.address) return;
     e.stopPropagation();
-    buttonPressInProgress.current = true;
 
     if (device.connected) {
       handleDisconnect(device.address);
     } else {
       handleConnect(device.address);
     }
-
-    setTimeout(() => {
-      buttonPressInProgress.current = false;
-    }, 100);
   };
 
   const renderContent = () => {
@@ -128,14 +134,12 @@ const BluetoothDevices = () => {
     return devices.map((device) => (
       <div
         key={device.address}
-        onTouchStart={() =>
-          !buttonPressInProgress.current && handleCardPress(device)
-        }
-        onMouseDown={() =>
-          !buttonPressInProgress.current && handleCardPress(device)
-        }
-        onTouchEnd={() => !buttonPressInProgress.current && handleCardRelease()}
-        onMouseUp={() => !buttonPressInProgress.current && handleCardRelease()}
+        onTouchStart={(event) => handleCardPress(device, event.touches[0])}
+        onTouchMove={handleTouchMove}
+        onTouchCancel={clearLongPressTimer}
+        onMouseDown={() => handleCardPress(device)}
+        onTouchEnd={clearLongPressTimer}
+        onMouseUp={clearLongPressTimer}
         onMouseLeave={clearLongPressTimer}
         className="bg-white/10 rounded-xl p-6 select-none border border-white/10"
       >
@@ -154,6 +158,8 @@ const BluetoothDevices = () => {
             )}
           </div>
           <button
+            onTouchStart={(event) => event.stopPropagation()}
+            onMouseDown={(event) => event.stopPropagation()}
             onClick={(e) => handleButtonClick(e, device)}
             className="bg-white/10 hover:bg-white/20 transition-colors duration-200 rounded-xl px-6 py-3 min-w-[160px] border border-white/10"
           >

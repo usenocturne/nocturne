@@ -161,7 +161,7 @@ int ipc_get_status_timeout(ipc_message *msg, unsigned int timeout_ms)
 	if (timeout_ms && ret == -ETIMEDOUT)
 		return 0;
 
-	return ret == 0 ? sizeof(*msg) : -1;
+	return ret == 0 ? (int)sizeof(*msg) : -1;
 }
 
 static int __ipc_start_notify(int connfd, ipc_message *msg, unsigned int timeout_ms)

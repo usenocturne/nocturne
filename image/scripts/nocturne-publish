@@ -203,7 +203,7 @@ if [[ -e "$DEST_DIR" && "${NOCTURNE_ALLOW_REPLACE:-0}" != "1" ]]; then
 fi
 
 rm -rf "${STAGE_DIR:?}"
-mkdir -p "$STAGE_DIR/assets" "$DEST_DIR"
+mkdir -p "$STAGE_DIR/assets"
 
 FULL_NAME=$(basename "$FULL_SWU")
 DELTA_NAME=$(basename "$DELTA_SWU")
@@ -295,5 +295,6 @@ PY
 echo "[publish] validated full+delta release version=$VERSION channel=$CHANNEL"
 echo "[publish] exported OTA image tree: $STAGE_ROOT"
 echo "[publish] manifest: $MANIFEST"
+mkdir -p "$DEST_DIR"
 rsync -a --delete "$STAGE_DIR/" "$DEST_DIR/"
 echo "[publish] published $VERSION to $DEST_DIR"

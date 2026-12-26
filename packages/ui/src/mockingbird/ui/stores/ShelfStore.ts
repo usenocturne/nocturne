@@ -270,7 +270,7 @@ class ShelfSwiperUiState {
   declare animateSliding: boolean;
   declare categories: Record<string, never>;
   declare collapseTimeouts: Map<string, ReturnType<typeof setTimeout>>;
-  declare expandedCategories: Set<string>;
+  declare expandedCategories: Map<string, number>;
   declare refreshTrigger: number;
   declare selectedItemIndex: number;
   declare shelfStore: ShelfStore;
@@ -281,7 +281,7 @@ class ShelfSwiperUiState {
     this.selectedItemIndex = 0;
     this.shelfStore = shelfStore;
     this.categories = {};
-    this.expandedCategories = new Set();
+    this.expandedCategories = new Map();
     this.collapseTimeouts = new Map();
     this.refreshTrigger = 0;
     this.animateSliding = false;
@@ -592,8 +592,7 @@ class ShelfSwiperUiState {
   }
 
   getCategoryVisibleCount(categoryId: string, defaultVisible = 5) {
-    const expandCount = this.expandedCategories.has(categoryId) ? 9 : 0;
-    return defaultVisible + expandCount;
+    return defaultVisible + (this.expandedCategories.get(categoryId) ?? 0);
   }
 
   get INITIAL_VISIBLE_ITEMS() {
@@ -610,7 +609,11 @@ class ShelfSwiperUiState {
   }
 
   expandCategory(categoryId: string) {
-    this.expandedCategories.add(categoryId);
+    this.expandedCategories.set(
+      categoryId,
+      (this.expandedCategories.get(categoryId) ?? 0) +
+        this.NUMBER_OF_ITEMS_TO_SHOW_ON_MORE,
+    );
     this.collapseOtherCategories(categoryId);
   }
 

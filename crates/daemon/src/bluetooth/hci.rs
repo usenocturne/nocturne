@@ -35,6 +35,29 @@ pub fn any_le_acl_connected(adapter: &Adapter) -> io::Result<bool> {
         .any(|connection| connection.link_type == LE_LINK))
 }
 
+pub(super) fn only_le_connected(
+    adapter: &Adapter,
+    peer: Address,
+    object: Address,
+) -> io::Result<bool> {
+    Ok(peer_has_only_le(&connection_list(adapter)?, peer, object))
+}
+
+fn peer_has_only_le(connections: &[HciConnection], peer: Address, object: Address) -> bool {
+    let mut le = false;
+    for connection in connections {
+        let mut address = connection.wire_address;
+        address.reverse();
+        if address == peer.0 || address == object.0 {
+            if connection.link_type != LE_LINK {
+                return false;
+            }
+            le = true;
+        }
+    }
+    le
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct HciConnection {
     wire_address: [u8; 6],
@@ -149,6 +172,27 @@ mod tests {
         assert!(connections
             .iter()
             .any(|connection| connection.link_type == LE_LINK));
+    }
+
+    #[test]
+    fn le_only_check_matches_private_and_identity_but_ignores_unrelated_links() {
+        let peer = Address([1, 2, 3, 4, 5, 6]);
+        let private = Address([6, 5, 4, 3, 2, 1]);
+        let le = HciConnection {
+            wire_address: [1, 2, 3, 4, 5, 6],
+            link_type: LE_LINK,
+        };
+        let classic = HciConnection {
+            wire_address: [6, 5, 4, 3, 2, 1],
+            link_type: 0x01,
+        };
+        let other = HciConnection {
+            wire_address: [8; 6],
+            link_type: 0x01,
+        };
+        assert!(peer_has_only_le(&[le, other], peer, private));
+        assert!(!peer_has_only_le(&[le, classic], peer, private));
+        assert!(!peer_has_only_le(&[other], peer, private));
     }
 
     #[test]

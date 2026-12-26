@@ -7,6 +7,6 @@ SRC_URI += " \
 
 do_install:append() {
     install -d ${D}${sysconfdir}/fastfetch
-    install -m 0644 ${UNPACKDIR}/nocturne.jsonc      ${D}${sysconfdir}/fastfetch/config.jsonc
+    sed "s|@@VERSION@@|${DISTRO_VERSION}|g" ${UNPACKDIR}/nocturne.jsonc > ${D}${sysconfdir}/fastfetch/config.jsonc
     install -m 0644 ${UNPACKDIR}/nocturne-logo.txt   ${D}${sysconfdir}/fastfetch/ascii-logo.txt
 }

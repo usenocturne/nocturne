@@ -2,6 +2,7 @@ pub mod accessory_setup;
 pub mod ancs;
 mod hci;
 pub mod pairing;
+mod phone_slot;
 
 use crate::app::msgpack::{
     create_audio_data_event, create_audio_recording_started_event,
@@ -9,7 +10,6 @@ use crate::app::msgpack::{
     MsgPackProtocolHandler, MAX_INBOUND_BUFFER,
 };
 use crate::audio;
-use crate::hardware::ImageCache;
 use crate::{
     app::{AppMessage, AppMessagePriority},
     error::Result,
@@ -34,6 +34,7 @@ use libnocturne::generated::bluetooth::{
     BluetoothDeviceUnpairRequest, BluetoothDeviceUnpairResponse, BluetoothPairingEvent,
 };
 use libnocturne::generated::bt_only::{AudioRecordingStartedEvent, AudioRecordingStoppedEvent};
+use phone_slot::{promote_recent_pairing, DeviceGrant, PhoneSlot, FRESH_PAIR_WINDOW};
 use serde::{Deserialize, Serialize};
 use serde_json as json;
 use std::collections::{HashMap, HashSet};
@@ -47,6 +48,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::{broadcast, mpsc, Mutex};
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 pub struct GenericConnection {
@@ -64,17 +66,17 @@ const ANCS_SERVICE_UUID: Uuid = Uuid::from_u128(0x7905F431_B5CE_4E99_A40F_4B1E12
 
 const IAP2_RECONNECT_INITIAL_DELAY: Duration = Duration::from_secs(2);
 const IAP2_RECONNECT_MAX_DELAY: Duration = Duration::from_secs(30);
-const IAP2_CLASSIFICATION_RETRY_ATTEMPTS: usize = 3;
+const IAP2_HALF_OPEN_ATTEMPTS: u8 = 3;
+const FRESH_PAIR_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+];
+const MACOS_POST_AUTH_PROBE_AT: Duration = Duration::from_secs(32);
 const DEFAULT_ADAPTER_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_ADAPTER_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const ANDROID_WAKE_GRANT_TTL: Duration = Duration::from_secs(30);
-/// Covers both iAP2 dial timeouts plus the Android wake that follows them.
-const PHONE_SWITCH_GRANT_TTL: Duration = Duration::from_secs(45);
 const KNOWN_MACOS_CONNECTORS_PATH: &str = "/var/lib/nocturne/known-macos-connectors.json";
-
-/// How long after a successful pairing an iAP2 connection still counts as
-/// part of the setup flow, warranting an immediate foreground app launch.
-const FRESH_PAIR_WINDOW: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConnectionOutcome {
@@ -102,15 +104,30 @@ enum ArmIap2ReconnectOutcome {
     Unavailable,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct DeviceGrant {
-    address: Address,
-    expires_at: Instant,
+struct HalfOpenRepair {
+    armed: bool,
+    failed_rounds: u8,
 }
 
-impl DeviceGrant {
-    fn covers(&self, address: Address, now: Instant) -> bool {
-        self.address == address && self.expires_at > now
+impl HalfOpenRepair {
+    fn new(known_iap2_peer: bool) -> Self {
+        Self {
+            armed: known_iap2_peer,
+            failed_rounds: 0,
+        }
+    }
+
+    fn should_disconnect(&mut self, le_only: bool, sessions_active: bool) -> bool {
+        if !self.armed || !le_only || sessions_active {
+            self.failed_rounds = 0;
+            return false;
+        }
+        self.failed_rounds += 1;
+        if self.failed_rounds < IAP2_HALF_OPEN_ATTEMPTS {
+            return false;
+        }
+        self.armed = false;
+        true
     }
 }
 
@@ -187,7 +204,7 @@ pub(crate) fn metadata_identifies_computer(
 struct Iap2ConnectionInputs {
     connections: Arc<Mutex<Vec<Iap2Connection>>>,
     generic_connections: Arc<Mutex<Vec<GenericConnection>>>,
-    phone_slot: Arc<Mutex<Option<DeviceGrant>>>,
+    phone_slot: Arc<Mutex<PhoneSlot>>,
     adapter: Adapter,
     reconnects: Arc<Mutex<HashMap<Address, JoinHandle<()>>>>,
     recent_pairings: Arc<Mutex<HashMap<Address, Instant>>>,
@@ -386,57 +403,42 @@ fn device_type_identifies_ios(device_type: &str) -> bool {
     )
 }
 
+fn device_monitor_events(
+    known: Vec<Address>,
+    events: impl futures::Stream<Item = AdapterEvent>,
+) -> impl futures::Stream<Item = (AdapterEvent, bool)> {
+    let mut monitored = HashSet::new();
+    let snapshot = known
+        .into_iter()
+        .map(|address| (AdapterEvent::DeviceAdded(address), true));
+    futures::stream::iter(snapshot)
+        .chain(events.map(|event| (event, false)))
+        .filter(move |(event, _)| {
+            let forward = match event {
+                AdapterEvent::DeviceAdded(address) => monitored.insert(*address),
+                AdapterEvent::DeviceRemoved(address) => {
+                    monitored.remove(address);
+                    true
+                }
+                _ => false,
+            };
+            std::future::ready(forward)
+        })
+}
+
 fn iap2_reconnect_allowed(paired: bool, blocked: bool) -> bool {
     paired && !blocked
 }
 
-/// Only one device may be connected at a time. The connected one wins unless the
-/// user just paired the newcomer or picked it on the Car Thing.
-fn must_yield_to_connected_device(
-    address: Address,
-    connected_peers: &[Address],
-    paired_at: Option<Instant>,
-    switch_grant: Option<DeviceGrant>,
-    now: Instant,
-) -> bool {
-    let freshly_paired =
-        paired_at.is_some_and(|at| now.saturating_duration_since(at) < FRESH_PAIR_WINDOW);
-    let picked = switch_grant.is_some_and(|grant| grant.covers(address, now));
-    !freshly_paired && !picked && connected_peers.iter().any(|peer| *peer != address)
-}
-
-fn update_recent_pairing(
-    recent_pairings: &mut HashMap<Address, Instant>,
-    object_address: Address,
-    canonical_address: Address,
-    paired: bool,
-    changed_at: Instant,
-) -> bool {
-    let was_paired = recent_pairings.contains_key(&object_address)
-        || recent_pairings.contains_key(&canonical_address);
-    recent_pairings.remove(&object_address);
-    recent_pairings.remove(&canonical_address);
-    if paired {
-        recent_pairings.insert(canonical_address, changed_at);
+fn fresh_pair_retry_delay(attempt: usize, macos: bool, elapsed: Duration) -> Option<Duration> {
+    if macos && attempt == FRESH_PAIR_RETRY_DELAYS.len() {
+        return Some(
+            MACOS_POST_AUTH_PROBE_AT
+                .saturating_sub(elapsed)
+                .max(FRESH_PAIR_RETRY_DELAYS[0]),
+        );
     }
-    paired && !was_paired
-}
-
-fn promote_recent_pairing(
-    recent_pairings: &mut HashMap<Address, Instant>,
-    old_address: Address,
-    canonical_address: Address,
-) {
-    if old_address == canonical_address {
-        return;
-    }
-    let Some(old_timestamp) = recent_pairings.remove(&old_address) else {
-        return;
-    };
-    recent_pairings
-        .entry(canonical_address)
-        .and_modify(|timestamp| *timestamp = (*timestamp).max(old_timestamp))
-        .or_insert(old_timestamp);
+    FRESH_PAIR_RETRY_DELAYS.get(attempt).copied()
 }
 
 fn promote_map_key<T>(
@@ -573,9 +575,8 @@ pub struct BluetoothDaemon {
     iap2_reconnects: Arc<Mutex<HashMap<Address, JoinHandle<()>>>>,
     generic_connections: Arc<Mutex<Vec<GenericConnection>>>,
     android_wake_grant: Arc<Mutex<Option<DeviceGrant>>>,
-    /// Held while a session is admitted, so only one device can win. The value
-    /// is the device the user asked to switch to while another was connected.
-    phone_slot: Arc<Mutex<Option<DeviceGrant>>>,
+    /// Held while a session is admitted, so only one device can win.
+    phone_slot: Arc<Mutex<PhoneSlot>>,
     ws_to_app_rx: Option<mpsc::UnboundedReceiver<AppMessage>>,
     websocket_server: Option<Arc<WebSocketServer>>,
     audio_event_rx: broadcast::Receiver<AudioEvent>,
@@ -626,7 +627,7 @@ impl BluetoothDaemon {
             iap2_reconnects: Arc::new(Mutex::new(HashMap::new())),
             generic_connections: Arc::new(Mutex::new(Vec::new())),
             android_wake_grant: Arc::new(Mutex::new(None)),
-            phone_slot: Arc::new(Mutex::new(None)),
+            phone_slot: Arc::new(Mutex::new(PhoneSlot::default())),
             ws_to_app_rx,
             websocket_server,
             audio_event_rx,
@@ -954,35 +955,34 @@ impl BluetoothDaemon {
                                                         .await;
                                                 }
                                             }
-                                            Some(addr) => {
-                                                match Address::from_str(&addr) {
-                                                    Err(_) => {
-                                                        warn!(
-                                                            "Invalid Bluetooth address: {}",
-                                                            addr
-                                                        );
-                                                        if let Some(ws_server) = &websocket_server {
-                                                            ws_server.send_response(
+                                            Some(addr) => match Address::from_str(&addr) {
+                                                Err(_) => {
+                                                    warn!("Invalid Bluetooth address: {}", addr);
+                                                    if let Some(ws_server) = &websocket_server {
+                                                        ws_server.send_response(
                                                                 ws_message.id,
                                                                 serde_json::json!({
                                                                     "error": "Invalid Bluetooth address"
                                                                 }),
                                                             ).await;
-                                                        }
                                                     }
-                                                    Ok(address) => {
-                                                        let connections_clone =
-                                                            Arc::clone(&connections);
-
-                                                        tokio::spawn(async move {
-                                                            match BluetoothDaemon::disconnect_device(
-                                                                address,
-                                                                connections_clone,
-                                                                ws_server_clone.clone(),
-                                                            ).await {
-                                                                Ok(()) => {
-                                                                    info!("Disconnected from {}", address);
-                                                                    if let Some(ws_server) = &ws_server_clone {
+                                                }
+                                                Ok(address) => {
+                                                    let inputs = connect_inputs.fork();
+                                                    tokio::spawn(async move {
+                                                        match Self::disconnect_requested_peer(
+                                                            address, &inputs,
+                                                        )
+                                                        .await
+                                                        {
+                                                            Ok(()) => {
+                                                                info!(
+                                                                    "Disconnected from {}",
+                                                                    address
+                                                                );
+                                                                if let Some(ws_server) =
+                                                                    &ws_server_clone
+                                                                {
                                                                     ws_server.send_response(
                                                                         msg_id,
                                                                         typed_json(BluetoothDeviceDisconnectResponse {
@@ -990,24 +990,28 @@ impl BluetoothDaemon {
                                                                             device: addr,
                                                                         }),
                                                                     ).await;
-                                                                    }
                                                                 }
-                                                                Err(e) => {
-                                                                    error!("Failed to disconnect {}: {}", address, e);
-                                                                    if let Some(ws_server) = &ws_server_clone {
-                                                                        ws_server.send_response(
+                                                            }
+                                                            Err(e) => {
+                                                                error!(
+                                                                    "Failed to disconnect {}: {}",
+                                                                    address, e
+                                                                );
+                                                                if let Some(ws_server) =
+                                                                    &ws_server_clone
+                                                                {
+                                                                    ws_server.send_response(
                                                                             msg_id,
                                                                             serde_json::json!({
                                                                                 "error": e.to_string()
                                                                             }),
                                                                         ).await;
-                                                                    }
                                                                 }
                                                             }
-                                                        });
-                                                    }
+                                                        }
+                                                    });
                                                 }
-                                            }
+                                            },
                                         }
                                     }
                                     "bluetooth.device.unpair" | "bluetooth.device.forget" => {
@@ -1054,16 +1058,10 @@ impl BluetoothDaemon {
                                                     }
                                                 }
                                                 Ok(address) => {
-                                                    let connections_clone =
-                                                        Arc::clone(&connections);
-
+                                                    let inputs = connect_inputs.fork();
                                                     tokio::spawn(async move {
-                                                        match BluetoothDaemon::unpair_device(
-                                                            address,
-                                                            connections_clone,
-                                                            ws_server_clone.clone(),
-                                                        )
-                                                        .await
+                                                        match Self::unpair_device(address, &inputs)
+                                                            .await
                                                         {
                                                             Ok(()) => {
                                                                 info!("Unpaired {}", address);
@@ -1305,7 +1303,12 @@ impl BluetoothDaemon {
             debug!("ANCS monitor disabled because no WebSocket server is configured");
             return;
         };
-        let (manager, monitor) = ancs::AncsMonitor::start(self.adapter.clone(), websocket_server);
+        let (manager, monitor) = ancs::AncsMonitor::start(
+            self.adapter.clone(),
+            websocket_server,
+            self.phone_slot.clone(),
+            self.generic_connections.clone(),
+        );
         self.ancs_manager = Some(manager);
         self.ancs_monitor = Some(monitor);
         info!("ANCS iPhone notification monitor started");
@@ -1320,6 +1323,11 @@ impl BluetoothDaemon {
             crate::system::config::get_serial_number().unwrap_or_else(|_| device_name.clone());
         match accessory_setup::AccessorySetupBootstrap::register(
             &self.adapter,
+            accessory_setup::ReconnectAdvertising {
+                slot: self.phone_slot.clone(),
+                iap2: self.connections.clone(),
+                spp: self.generic_connections.clone(),
+            },
             &device_name,
             &device_serial,
         )
@@ -1349,9 +1357,14 @@ impl BluetoothDaemon {
 
         tokio::spawn(async move {
             match adapter.events().await {
-                Ok(mut events) => {
+                Ok(events) => {
                     info!("Device monitor started");
-                    while let Some(event) = events.next().await {
+                    let known = adapter.device_addresses().await.unwrap_or_else(|error| {
+                        warn!(%error, "Failed to enumerate existing Bluetooth devices");
+                        Vec::new()
+                    });
+                    let mut events = device_monitor_events(known, events);
+                    while let Some((event, existing)) = events.next().await {
                         match event {
                             AdapterEvent::DeviceAdded(address) => {
                                 info!("Device added: {}", address);
@@ -1360,13 +1373,22 @@ impl BluetoothDaemon {
                                     let ws = websocket_server.clone();
                                     let inputs = connection_inputs.fork();
                                     tokio::spawn(async move {
-                                        Self::monitor_device_events(device, address, ws, inputs)
-                                            .await;
+                                        Self::monitor_device_events(
+                                            device, address, ws, inputs, existing,
+                                        )
+                                        .await;
                                     });
                                 }
                             }
                             AdapterEvent::DeviceRemoved(address) => {
                                 info!("Device removed: {}", address);
+                                connection_inputs
+                                    .phone_slot
+                                    .lock()
+                                    .await
+                                    .cancel_fresh_pair(address);
+                                Self::cancel_iap2_reconnect(&connection_inputs.reconnects, address)
+                                    .await;
                                 pairing::pairing_finished(&address.to_string());
                                 if let Some(ws) = &websocket_server {
                                     ws.broadcast_event(
@@ -1395,10 +1417,20 @@ impl BluetoothDaemon {
         address: Address,
         websocket_server: Option<Arc<WebSocketServer>>,
         connection_inputs: Iap2ConnectionInputs,
+        existing: bool,
     ) {
+        let previously_paired = existing && device.is_paired().await.unwrap_or(false);
         match device.events().await {
             Ok(mut events) => {
-                if device.is_paired().await.unwrap_or(false) {
+                let mut peer = device.remote_address().await.unwrap_or(address);
+                if previously_paired {
+                    connection_inputs
+                        .phone_slot
+                        .lock()
+                        .await
+                        .startup_bonds
+                        .insert(peer);
+                } else if device.is_paired().await.unwrap_or(false) {
                     Self::handle_pairing_state(
                         address,
                         true,
@@ -1406,6 +1438,9 @@ impl BluetoothDaemon {
                         &connection_inputs,
                     )
                     .await;
+                }
+                if device.is_connected().await.unwrap_or(false) {
+                    Self::reject_unsolicited_link(&connection_inputs, &device, peer).await;
                 }
 
                 while let Some(event) = events.next().await {
@@ -1419,9 +1454,15 @@ impl BluetoothDaemon {
                             )
                             .await;
                         }
+                        DeviceEvent::PropertyChanged(DeviceProperty::RemoteAddress(identity)) => {
+                            peer = identity;
+                        }
                         DeviceEvent::PropertyChanged(DeviceProperty::Connected(connected)) => {
-                            info!("Device {} connected status changed: {}", address, connected);
-                            if !connected {
+                            info!("Device {} connected status changed: {}", peer, connected);
+                            if connected {
+                                Self::reject_unsolicited_link(&connection_inputs, &device, peer)
+                                    .await;
+                            } else {
                                 pairing::pairing_finished(&address.to_string());
                             }
                             if let Some(ws) = &websocket_server {
@@ -1434,7 +1475,7 @@ impl BluetoothDaemon {
                                             "disconnected"
                                         }
                                         .to_string(),
-                                        device: address.to_string(),
+                                        device: peer.to_string(),
                                     }),
                                 )
                                 .await;
@@ -1443,10 +1484,41 @@ impl BluetoothDaemon {
                         _ => {}
                     }
                 }
+                if peer != address
+                    && Self::resolve_bluez_device(&connection_inputs.adapter, peer)
+                        .await
+                        .is_none()
+                {
+                    Self::cancel_iap2_reconnect(&connection_inputs.reconnects, peer).await;
+                }
             }
             Err(e) => {
                 debug!("Failed to monitor device {} events: {}", address, e);
             }
+        }
+    }
+
+    async fn reject_unsolicited_link(
+        inputs: &Iap2ConnectionInputs,
+        device: &Device,
+        peer: Address,
+    ) {
+        let slot = inputs.phone_slot.lock().await;
+        let paired_at = inputs.recent_pairings.lock().await.get(&peer).copied();
+        if !slot.disconnected.contains(&peer)
+            && !slot.startup_bonds.contains(&peer)
+            && paired_at.is_none()
+        {
+            return;
+        }
+        let peers = Self::connected_peers(inputs).await;
+        if peers.contains(&peer) || !slot.must_yield(peer, &peers, paired_at) {
+            return;
+        }
+        drop(slot);
+        info!(%peer, "Disconnecting unsolicited Bluetooth link");
+        if let Err(error) = device.disconnect().await {
+            warn!(%peer, %error, "Failed to disconnect unsolicited Bluetooth link");
         }
     }
 
@@ -1467,21 +1539,27 @@ impl BluetoothDaemon {
             paired,
             "Device paired status observed"
         );
-        let should_recover = {
+        let recovery = {
+            let mut slot = connection_inputs.phone_slot.lock().await;
             let mut recent_pairings = connection_inputs.recent_pairings.lock().await;
-            update_recent_pairing(
+            slot.observe_pairing(
                 &mut recent_pairings,
                 object_address,
                 canonical_address,
                 paired,
-                Instant::now(),
             )
         };
         if paired {
             pairing::pairing_finished(&object_address.to_string());
             pairing::pairing_finished(&canonical_address.to_string());
+            if recovery.is_none() {
+                return;
+            }
         }
         if !paired {
+            for address in [object_address, canonical_address] {
+                Self::cancel_iap2_reconnect(&connection_inputs.reconnects, address).await;
+            }
             connection_inputs
                 .known_macos_connectors
                 .forget(&[object_address, canonical_address])
@@ -1498,10 +1576,10 @@ impl BluetoothDaemon {
             )
             .await;
         }
-        if should_recover {
+        if let Some(cancel) = recovery {
             let recovery_inputs = connection_inputs.fork();
             tokio::spawn(async move {
-                Self::arm_fresh_pair_transport(recovery_inputs, canonical_address).await;
+                Self::arm_fresh_pair_transport(recovery_inputs, canonical_address, cancel).await;
             });
         }
     }
@@ -1555,9 +1633,8 @@ impl BluetoothDaemon {
             while let Some(req) = handle.next().await {
                 let transport_device = req.device();
                 let device = Self::canonical_address(&inputs.adapter, transport_device).await;
-                let switch_grant = *inputs.phone_slot.lock().await;
-                if Self::must_yield(&inputs, switch_grant, device).await {
-                    info!(%device, direction, "Rejecting iAP2 connection because another device is connected");
+                if Self::must_yield(&inputs, &*inputs.phone_slot.lock().await, device).await {
+                    info!(%device, direction, "Rejecting unsolicited iAP2 connection");
                     req.reject(ReqError::Rejected);
                     continue;
                 }
@@ -1645,8 +1722,8 @@ impl BluetoothDaemon {
                 }
 
                 let mut phone_slot = inputs.phone_slot.lock().await;
-                if Self::must_yield(&inputs, *phone_slot, device).await {
-                    info!(%device, "Rejecting SPP connection because another device is connected");
+                if Self::must_yield(&inputs, &phone_slot, device).await {
+                    info!(%device, "Rejecting unsolicited SPP connection");
                     req.reject(ReqError::Rejected);
                     continue;
                 }
@@ -1719,7 +1796,7 @@ impl BluetoothDaemon {
                             .await;
                         });
 
-                        phone_slot.take_if(|grant| grant.address == device);
+                        phone_slot.session_started(device);
                         Self::disconnect_other_devices(&inputs, device).await;
                     }
                     Err(e) => {
@@ -1750,15 +1827,8 @@ impl BluetoothDaemon {
             device
         );
 
-        let image_cache = match ImageCache::new().await {
-            Ok(cache) => Arc::new(Mutex::new(cache)),
-            Err(e) => {
-                error!("Failed to create image cache for SPP handler: {}", e);
-                return;
-            }
-        };
         let mut handler = if let Some(ref ws) = websocket_server {
-            MsgPackProtocolHandler::with_image_cache(Some(Arc::clone(ws)), Arc::clone(&image_cache))
+            MsgPackProtocolHandler::with_image_cache(Some(Arc::clone(ws)), ws.image_cache())
         } else {
             MsgPackProtocolHandler::new(None)
         };
@@ -2181,30 +2251,18 @@ impl BluetoothDaemon {
         }
 
         let mut phone_slot = inputs.phone_slot.lock().await;
-        if Self::must_yield(&inputs, *phone_slot, device).await {
+        if Self::must_yield(&inputs, &phone_slot, device).await {
             return Err(crate::error::NocturnedError::General(anyhow::anyhow!(
-                "another device is already connected"
+                "unsolicited iAP2 connection"
             )));
         }
-
-        if let Some(ws_server) = &inputs.websocket_server {
-            ws_server
-                .broadcast_event(
-                    "bluetooth.connection".to_string(),
-                    typed_json(BluetoothConnectionEvent {
-                        event: "connection_established".to_string(),
-                        device: device.to_string(),
-                        connection_type: Some("iap2".to_string()),
-                        device_type: Some("iphone".to_string()),
-                        channel: Some(IAP2_RFCOMM_CHANNEL),
-                        initiated_by: None,
-                    }),
-                )
-                .await;
+        if Self::has_live_iap2_connection(&inputs.connections, device).await {
+            info!(%device, "Ignoring duplicate iAP2 stream");
+            return Ok(());
         }
 
         Self::handle_new_connection(device, stream, inputs.fork(), cancel_reconnect).await?;
-        phone_slot.take_if(|grant| grant.address == device);
+        phone_slot.session_started(device);
         Self::disconnect_other_devices(&inputs, device).await;
         Ok(())
     }
@@ -2217,10 +2275,6 @@ impl BluetoothDaemon {
     ) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> {
         Box::pin(async move {
             info!("Establishing iAP2 connection with {}", device);
-
-            if cancel_reconnect {
-                Self::cancel_iap2_reconnect(&inputs.reconnects, device).await;
-            }
 
             // A connection right after a pairing is the setup flow: the user just
             // paired in Settings and expects the app to open, so RequestAppLaunch
@@ -2256,6 +2310,26 @@ impl BluetoothDaemon {
                 },
             )
             .await?;
+
+            if cancel_reconnect {
+                Self::cancel_iap2_reconnect(&inputs.reconnects, device).await;
+            }
+
+            if let Some(ws_server) = &websocket_server_clone {
+                ws_server
+                    .broadcast_event(
+                        "bluetooth.connection".to_string(),
+                        typed_json(BluetoothConnectionEvent {
+                            event: "connection_established".to_string(),
+                            device: device.to_string(),
+                            connection_type: Some("iap2".to_string()),
+                            device_type: Some("iphone".to_string()),
+                            channel: Some(IAP2_RFCOMM_CHANNEL),
+                            initiated_by: None,
+                        }),
+                    )
+                    .await;
+            }
 
             let conn_clone = connection.clone();
             let user_flag = conn_clone.user_disconnect_flag();
@@ -2345,19 +2419,9 @@ impl BluetoothDaemon {
         peers
     }
 
-    async fn must_yield(
-        inputs: &Iap2ConnectionInputs,
-        switch_grant: Option<DeviceGrant>,
-        address: Address,
-    ) -> bool {
+    async fn must_yield(inputs: &Iap2ConnectionInputs, slot: &PhoneSlot, address: Address) -> bool {
         let paired_at = inputs.recent_pairings.lock().await.get(&address).copied();
-        must_yield_to_connected_device(
-            address,
-            &Self::connected_peers(inputs).await,
-            paired_at,
-            switch_grant,
-            Instant::now(),
-        )
+        slot.must_yield(address, &Self::connected_peers(inputs).await, paired_at)
     }
 
     async fn disconnect_other_devices(inputs: &Iap2ConnectionInputs, address: Address) {
@@ -2367,12 +2431,9 @@ impl BluetoothDaemon {
         others.dedup();
         for peer in others {
             info!(%peer, replaced_by = %address, "Disconnecting the previous device");
-            let connections = inputs.connections.clone();
-            let websocket_server = inputs.websocket_server.clone();
+            let inputs = inputs.fork();
             tokio::spawn(async move {
-                if let Err(error) =
-                    Self::disconnect_device(peer, connections, websocket_server).await
-                {
+                if let Err(error) = Self::disconnect_device(peer, &inputs).await {
                     warn!(%peer, %error, "Failed to disconnect the previous device");
                 }
             });
@@ -2390,22 +2451,96 @@ impl BluetoothDaemon {
         *conns = live;
     }
 
-    async fn arm_fresh_pair_transport(inputs: Iap2ConnectionInputs, address: Address) {
-        let mut delay = IAP2_RECONNECT_INITIAL_DELAY;
-        for attempt in 0..=IAP2_CLASSIFICATION_RETRY_ATTEMPTS {
-            if inputs.known_macos_connectors.contains(address).await
-                || Self::looks_like_computer(&inputs.adapter, address).await
-            {
-                match tokio::time::timeout(
-                    Self::MACOS_CONNECTOR_PROBE_TIMEOUT,
-                    Self::probe_macos_connector(address, inputs.websocket_server.clone()),
-                )
-                .await
+    async fn finish_explicit_mac_probe(
+        address: Address,
+        phone_slot: &Mutex<PhoneSlot>,
+        recent_pairings: &Mutex<HashMap<Address, Instant>>,
+        connectors: &KnownMacOSConnectors,
+    ) {
+        let slot = phone_slot.lock().await;
+        let paired = slot.startup_bonds.contains(&address)
+            || recent_pairings.lock().await.contains_key(&address);
+        if paired {
+            connectors.remember(address).await;
+        }
+    }
+
+    async fn finish_fresh_mac_probe(
+        address: Address,
+        phone_slot: &Mutex<PhoneSlot>,
+        connectors: &KnownMacOSConnectors,
+        cancel: &CancellationToken,
+    ) -> Option<ConnectionOutcome> {
+        let slot = phone_slot.lock().await;
+        let pair = slot.fresh_pair.as_ref()?;
+        if cancel.is_cancelled() || !pair.addresses.contains(&address) {
+            return None;
+        }
+        connectors.remember(address).await;
+        Some(if pair.established {
+            ConnectionOutcome::Connected
+        } else {
+            ConnectionOutcome::WaitingForMacConnector
+        })
+    }
+
+    async fn arm_fresh_pair_transport(
+        inputs: Iap2ConnectionInputs,
+        address: Address,
+        cancel: CancellationToken,
+    ) {
+        let started = Instant::now();
+        let mut macos = inputs.known_macos_connectors.contains(address).await;
+        for attempt in 0..=FRESH_PAIR_RETRY_DELAYS.len() + 1 {
+            if cancel.is_cancelled() {
+                return;
+            }
+            let resolved = Self::resolve_bluez_device(&inputs.adapter, address).await;
+            if !macos {
+                if let Some(peer) = &resolved {
+                    macos = Self::device_looks_like_computer(&peer.device, address).await;
+                }
+            }
+            if macos {
+                let Some(peer) = resolved else { return };
+                let (paired, blocked) =
+                    tokio::join!(peer.device.is_paired(), peer.device.is_blocked());
+                if peer.canonical_address != address
+                    || !matches!((paired, blocked), (Ok(true), Ok(false)))
                 {
-                    Ok(Ok(())) => {
-                        inputs.known_macos_connectors.remember(address).await;
-                        info!(%address, "Freshly paired macOS connector probed; waiting for channel 2 callback");
+                    return;
+                }
+                {
+                    let slot = inputs.phone_slot.lock().await;
+                    if !slot.can_probe_fresh_mac(
+                        address,
+                        &Self::connected_peers(&inputs).await,
+                        attempt,
+                    ) {
                         return;
+                    }
+                }
+                let result = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return,
+                    result = tokio::time::timeout(
+                        Self::MACOS_CONNECTOR_PROBE_TIMEOUT,
+                        Self::probe_macos_connector(address, inputs.websocket_server.clone()),
+                    ) => result,
+                };
+                match result {
+                    Ok(Ok(())) => {
+                        let outcome = Self::finish_fresh_mac_probe(
+                            address,
+                            &inputs.phone_slot,
+                            &inputs.known_macos_connectors,
+                            &cancel,
+                        )
+                        .await;
+                        if outcome != Some(ConnectionOutcome::WaitingForMacConnector) {
+                            return;
+                        }
+                        info!(%address, "Freshly paired macOS connector probed; waiting for channel 2 callback");
                     }
                     Ok(Err(error)) => {
                         warn!(%address, %error, "Fresh-pair macOS connector probe failed");
@@ -2426,12 +2561,14 @@ impl BluetoothDaemon {
                 }
             }
 
-            if attempt == IAP2_CLASSIFICATION_RETRY_ATTEMPTS {
+            let Some(delay) = fresh_pair_retry_delay(attempt, macos, started.elapsed()) else {
                 debug!(%address, "Fresh-pair transport recovery exhausted its retries");
                 return;
+            };
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = tokio::time::sleep(delay) => {}
             }
-            tokio::time::sleep(delay).await;
-            delay = (delay * 2).min(IAP2_RECONNECT_MAX_DELAY);
         }
     }
 
@@ -2497,6 +2634,10 @@ impl BluetoothDaemon {
             }
         }
 
+        let slot = inputs.phone_slot.lock().await;
+        if slot.disconnected.contains(&address) {
+            return ArmIap2ReconnectOutcome::Blocked;
+        }
         let task_inputs = inputs.fork();
         let mut guard = inputs.reconnects.lock().await;
         if [address, requested_address, object_address]
@@ -2510,25 +2651,27 @@ impl BluetoothDaemon {
             return ArmIap2ReconnectOutcome::AlreadyActive;
         }
         info!(%address, "Arming iAP2 reconnect (session down, recovering)");
-        let task = tokio::spawn(Self::iap2_reconnect_loop(task_inputs, address));
+        let task = tokio::spawn(Self::iap2_reconnect_loop(
+            task_inputs,
+            address,
+            known_iap2_peer,
+        ));
         guard.insert(address, task);
         ArmIap2ReconnectOutcome::Armed
     }
 
-    async fn iap2_reconnect_loop(inputs: Iap2ConnectionInputs, mut address: Address) {
+    async fn iap2_reconnect_loop(
+        inputs: Iap2ConnectionInputs,
+        mut address: Address,
+        known_iap2_peer: bool,
+    ) {
         let mut delay = IAP2_RECONNECT_INITIAL_DELAY;
+        let mut repair = HalfOpenRepair::new(known_iap2_peer);
         loop {
             tokio::time::sleep(delay).await;
 
             if Self::has_live_iap2_connection(&inputs.connections, address).await {
                 return;
-            }
-
-            let switch_grant = *inputs.phone_slot.lock().await;
-            if Self::must_yield(&inputs, switch_grant, address).await {
-                debug!(%address, "Another device is connected; holding iAP2 recovery");
-                delay = IAP2_RECONNECT_INITIAL_DELAY;
-                continue;
             }
 
             let Some(resolved) = Self::resolve_bluez_device(&inputs.adapter, address).await else {
@@ -2598,6 +2741,18 @@ impl BluetoothDaemon {
                 return;
             }
 
+            {
+                let slot = inputs.phone_slot.lock().await;
+                if slot.disconnected.contains(&address) {
+                    return;
+                }
+                if Self::must_yield(&inputs, &slot, address).await {
+                    debug!(%address, "Another device is connected; holding iAP2 recovery");
+                    delay = IAP2_RECONNECT_INITIAL_DELAY;
+                    continue;
+                }
+            }
+
             info!(%address, ?delay, "Re-dialing iAP2 RFCOMM channel directly");
             match tokio::time::timeout(
                 Self::IAP2_LINK_TIMEOUT,
@@ -2627,23 +2782,58 @@ impl BluetoothDaemon {
                 Err(_) => debug!(%address, "Direct iAP2 RFCOMM re-dial timed out"),
             }
 
+            if Self::must_yield(&inputs, &*inputs.phone_slot.lock().await, address).await {
+                delay = IAP2_RECONNECT_INITIAL_DELAY;
+                continue;
+            }
+
             match tokio::time::timeout(
                 Self::IAP2_LINK_TIMEOUT,
                 resolved.device.connect_profile(&iap2_rs::IAP2_DEVICE_UUID),
             )
             .await
             {
-                Ok(Ok(())) => info!(
-                    %address,
-                    object_address = %resolved.object_address,
-                    "BlueZ iAP2 profile re-dial requested; awaiting NewConnection"
-                ),
+                Ok(Ok(())) => {
+                    info!(
+                        %address,
+                        object_address = %resolved.object_address,
+                        "BlueZ iAP2 profile re-dial requested; awaiting NewConnection"
+                    );
+                    delay = (delay * 2).min(IAP2_RECONNECT_MAX_DELAY);
+                    continue;
+                }
                 Ok(Err(error)) => {
                     debug!(%address, %error, "BlueZ iAP2 profile re-dial failed; backing off")
                 }
                 Err(_) => debug!(%address, "BlueZ iAP2 profile re-dial timed out; backing off"),
             }
             delay = (delay * 2).min(IAP2_RECONNECT_MAX_DELAY);
+            if repair.armed {
+                let slot = inputs.phone_slot.lock().await;
+                let le_only =
+                    hci::only_le_connected(&inputs.adapter, address, resolved.object_address)
+                        .unwrap_or(false);
+                if !slot.disconnected.contains(&address)
+                    && repair.should_disconnect(
+                        le_only,
+                        !Self::connected_peers(&inputs).await.is_empty(),
+                    )
+                {
+                    warn!(%address, "Cycling stalled LE-only link after repeated iAP2 dial failures");
+                    match tokio::time::timeout(
+                        Self::IAP2_LINK_TIMEOUT,
+                        resolved.device.disconnect(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => delay = IAP2_RECONNECT_INITIAL_DELAY,
+                        Ok(Err(error)) => {
+                            warn!(%address, %error, "Failed to cycle stalled LE link")
+                        }
+                        Err(_) => warn!(%address, "Timed out cycling stalled LE link"),
+                    }
+                }
+            }
         }
     }
 
@@ -2680,36 +2870,15 @@ impl BluetoothDaemon {
             }
         }
 
-        if inputs.connections.lock().await.iter().any(|connection| {
-            connection.address() == address || connection.address() == requested_address
-        }) {
-            info!("Device {} already has an active iAP2 session", address);
-            return Ok(ConnectionOutcome::Connected);
-        }
-        if inputs
-            .generic_connections
-            .lock()
-            .await
-            .iter()
-            .any(|connection| {
-                connection.device_address == address
-                    || connection.device_address == requested_address
-            })
         {
-            info!("Device {} already has an active SPP session", address);
-            return Ok(ConnectionOutcome::Connected);
-        }
-
-        if Self::connected_peers(&inputs)
-            .await
-            .iter()
-            .any(|peer| *peer != address)
-        {
-            info!(%address, "User picked another device; it will replace the connected one");
-            *inputs.phone_slot.lock().await = Some(DeviceGrant {
-                address,
-                expires_at: Instant::now() + PHONE_SWITCH_GRANT_TTL,
-            });
+            let mut slot = inputs.phone_slot.lock().await;
+            let peers = Self::connected_peers(&inputs).await;
+            if peers.contains(&address) || peers.contains(&requested_address) {
+                slot.select_peer(address);
+                info!(%address, "Device already has an active session");
+                return Ok(ConnectionOutcome::Connected);
+            }
+            slot.pick(address, !peers.is_empty());
         }
 
         let recovery_running = inputs
@@ -2756,7 +2925,13 @@ impl BluetoothDaemon {
             .await
             {
                 Ok(Ok(())) => {
-                    inputs.known_macos_connectors.remember(address).await;
+                    Self::finish_explicit_mac_probe(
+                        address,
+                        &inputs.phone_slot,
+                        &inputs.recent_pairings,
+                        &inputs.known_macos_connectors,
+                    )
+                    .await;
                     info!(
                         "macOS connector probe sent to {}; waiting for channel 2 callback",
                         address
@@ -2872,8 +3047,10 @@ impl BluetoothDaemon {
             info!("Bluetooth device {} classification unavailable", address);
             return false;
         };
-        let device = resolved.device;
+        Self::device_looks_like_computer(&resolved.device, address).await
+    }
 
+    async fn device_looks_like_computer(device: &Device, address: Address) -> bool {
         let icon = device.icon().await.ok().flatten();
         let class = device.class().await.ok().flatten();
         let alias = device.alias().await.ok();
@@ -2922,13 +3099,12 @@ impl BluetoothDaemon {
         Ok(())
     }
 
-    pub async fn disconnect_device(
+    async fn stop_iap2_for_disconnect(
         address: Address,
-        connections: Arc<Mutex<Vec<Iap2Connection>>>,
-        websocket_server: Option<Arc<WebSocketServer>>,
-    ) -> Result<()> {
-        info!("Disconnecting device {}", address);
-
+        connections: &Arc<Mutex<Vec<Iap2Connection>>>,
+        reconnects: &Arc<Mutex<HashMap<Address, JoinHandle<()>>>>,
+    ) -> bool {
+        Self::cancel_iap2_reconnect(reconnects, address).await;
         let active_connections: Vec<_> = connections
             .lock()
             .await
@@ -2942,123 +3118,95 @@ impl BluetoothDaemon {
             connection.wait_for_cleanup().await;
         }
 
-        let owned_transport_closed = !active_connections.is_empty();
-        let result = tokio::task::spawn_blocking(move || -> Result<()> {
-            use dbus::blocking::stdintf::org_freedesktop_dbus::ObjectManager;
-            use std::time::Duration;
-
-            let conn = Connection::new_system().map_err(|e| {
-                crate::error::NocturnedError::Config(format!("Failed to connect to D-Bus: {}", e))
-            })?;
-            let proxy = conn.with_proxy("org.bluez", "/", Duration::from_secs(2));
-            let objects = proxy
-                .get_managed_objects()
-                .map_err(|e| crate::error::NocturnedError::General(anyhow::anyhow!(e)))?;
-
-            let mut candidates = Vec::new();
-            let mut device_paths = HashMap::new();
-            for (path, ifaces) in objects {
-                let Some(props) = ifaces.get("org.bluez.Device1") else {
-                    continue;
-                };
-                let Some(object_address) = path
-                    .rsplit('/')
-                    .next()
-                    .and_then(|name| name.strip_prefix("dev_"))
-                    .and_then(|name| name.replace('_', ":").parse().ok())
-                else {
-                    continue;
-                };
-                let remote_address = props
-                    .get("Address")
-                    .and_then(|value| value.0.as_str())
-                    .and_then(|value| value.parse().ok());
-                candidates.push(BluezDeviceCandidate {
-                    object_address,
-                    remote_address,
-                    paired: props.get("Paired").and_then(|value| value.0.as_i64()) == Some(1),
-                    connected: props.get("Connected").and_then(|value| value.0.as_i64()) == Some(1),
-                });
-                device_paths.insert(object_address, path);
-            }
-
-            let device_path = select_device_address(address, &candidates)
-                .and_then(|(object_address, _)| device_paths.remove(&object_address))
-                .ok_or_else(|| {
-                    crate::error::NocturnedError::General(anyhow::anyhow!(
-                        "Device not found in BlueZ"
-                    ))
-                })?;
-
-            let dev_proxy = conn.with_proxy("org.bluez", device_path, Duration::from_secs(4));
-            let call_res: std::result::Result<(), dbus::Error> =
-                dev_proxy.method_call("org.bluez.Device1", "Disconnect", ());
-            match call_res {
-                Ok(()) => Ok(()),
-                Err(e) => {
-                    let msg = e.to_string();
-                    if msg.contains("NotConnected") || msg.contains("not connected") {
-                        if owned_transport_closed {
-                            return Ok(());
-                        }
-                        Err(crate::error::NocturnedError::General(anyhow::anyhow!(
-                            "Device not connected"
-                        )))
-                    } else {
-                        Err(crate::error::NocturnedError::General(anyhow::anyhow!(msg)))
-                    }
-                }
-            }
-        })
-        .await;
-
-        match result {
-            Ok(inner) => {
-                inner?;
-
-                let mut conns = connections.lock().await;
-                conns.retain(|c| c.address() != address);
-
-                if let Some(ws_server) = &websocket_server {
-                    ws_server
-                        .clear_app_ready_for_route(&format!("iap2:{address}"))
-                        .await;
-                    ws_server
-                        .broadcast_event(
-                            "bluetooth.connection".to_string(),
-                            typed_json(BluetoothConnectionEvent {
-                                event: "connection_closed".to_string(),
-                                device: address.to_string(),
-                                connection_type: Some("rfcomm".to_string()),
-                                device_type: None,
-                                channel: None,
-                                initiated_by: Some("user".to_string()),
-                            }),
-                        )
-                        .await;
-                }
-
-                Ok(())
-            }
-            Err(e) => {
-                warn!("Failed to run disconnect in blocking task: {}", e);
-                Err(crate::error::NocturnedError::General(anyhow::anyhow!(
-                    e.to_string()
-                )))
-            }
-        }
+        !active_connections.is_empty()
     }
 
-    pub async fn unpair_device(
+    async fn disconnect_requested_peer(
         address: Address,
-        connections: Arc<Mutex<Vec<Iap2Connection>>>,
-        websocket_server: Option<Arc<WebSocketServer>>,
+        inputs: &Iap2ConnectionInputs,
     ) -> Result<()> {
+        let peer = Self::canonical_address(&inputs.adapter, address).await;
+        inputs.phone_slot.lock().await.disconnect(peer);
+        if peer != address {
+            Self::cancel_iap2_reconnect(&inputs.reconnects, address).await;
+        }
+        Self::disconnect_device(peer, inputs).await
+    }
+
+    async fn disconnect_device(address: Address, inputs: &Iap2ConnectionInputs) -> Result<()> {
+        info!("Disconnecting device {}", address);
+        let owned =
+            Self::stop_iap2_for_disconnect(address, &inputs.connections, &inputs.reconnects).await;
+        let resolved = Self::resolve_bluez_device(&inputs.adapter, address)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("Device not found in BlueZ"))?;
+        let device = resolved.device;
+        let timeout = Duration::from_secs(4);
+        match tokio::time::timeout(timeout, device.disconnect()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                if !owned || device.is_connected().await? {
+                    return Err(error.into());
+                }
+            }
+            Err(error) => {
+                if device.is_connected().await? {
+                    let object_address = resolved.object_address;
+                    let requested = inputs
+                        .phone_slot
+                        .lock()
+                        .await
+                        .disconnected
+                        .contains(&address);
+                    if !requested
+                        || !hci::only_le_connected(&inputs.adapter, address, object_address)?
+                    {
+                        return Err(
+                            anyhow::anyhow!("Bluetooth disconnect timed out: {error}").into()
+                        );
+                    }
+                    info!(%address, "Retrying disconnect of remaining LE link");
+                    tokio::time::timeout(timeout, device.disconnect())
+                        .await
+                        .map_err(|error| anyhow::anyhow!("LE disconnect timed out: {error}"))??;
+                }
+            }
+        }
+
+        if owned {
+            return Ok(());
+        }
+        if let Some(server) = &inputs.websocket_server {
+            server
+                .clear_app_ready_for_route(&format!("iap2:{address}"))
+                .await;
+            server
+                .broadcast_event(
+                    "bluetooth.connection".to_string(),
+                    typed_json(BluetoothConnectionEvent {
+                        event: "connection_closed".to_string(),
+                        device: address.to_string(),
+                        connection_type: Some("rfcomm".to_string()),
+                        device_type: None,
+                        channel: None,
+                        initiated_by: Some("user".to_string()),
+                    }),
+                )
+                .await;
+        }
+        Ok(())
+    }
+
+    async fn unpair_device(requested: Address, inputs: &Iap2ConnectionInputs) -> Result<()> {
+        let (object_address, address) = Self::resolve_bluez_device(&inputs.adapter, requested)
+            .await
+            .map(|device| (device.object_address, device.canonical_address))
+            .unwrap_or((requested, requested));
         info!("Unpairing device {}", address);
 
-        let _ =
-            Self::disconnect_device(address, Arc::clone(&connections), websocket_server.clone())
-                .await;
+        if let Err(error) = Self::disconnect_requested_peer(address, inputs).await {
+            debug!(%address, %error, "Continuing unpair after disconnect failed");
+        }
 
         let addr_str = address.to_string();
         let result = tokio::task::spawn_blocking(move || -> Result<()> {
@@ -3118,12 +3266,18 @@ impl BluetoothDaemon {
 
         match result {
             Ok(inner) => {
-                inner?;
-
-                let mut conns = connections.lock().await;
+                Self::finish_unpair(
+                    inner,
+                    &[requested, object_address, address],
+                    &inputs.phone_slot,
+                    &inputs.recent_pairings,
+                    &inputs.known_macos_connectors,
+                )
+                .await?;
+                let mut conns = inputs.connections.lock().await;
                 conns.retain(|c| c.address() != address);
 
-                if let Some(ws_server) = &websocket_server {
+                if let Some(ws_server) = &inputs.websocket_server {
                     ws_server
                         .broadcast_event(
                             "bluetooth.device".to_string(),
@@ -3140,6 +3294,28 @@ impl BluetoothDaemon {
                 e.to_string()
             ))),
         }
+    }
+
+    async fn finish_unpair(
+        removal: Result<()>,
+        addresses: &[Address],
+        phone_slot: &Mutex<PhoneSlot>,
+        recent_pairings: &Mutex<HashMap<Address, Instant>>,
+        known_macos_connectors: &KnownMacOSConnectors,
+    ) -> Result<()> {
+        removal?;
+        {
+            let mut slot = phone_slot.lock().await;
+            let mut recent = recent_pairings.lock().await;
+            for address in addresses {
+                slot.cancel_fresh_pair(*address);
+                slot.startup_bonds.remove(address);
+                slot.disconnected.remove(address);
+                recent.remove(address);
+            }
+        }
+        known_macos_connectors.forget(addresses).await;
+        Ok(())
     }
 
     async fn cleanup(&mut self) -> Result<()> {
@@ -3212,6 +3388,7 @@ impl SppLineBuffer {
 
 #[cfg(test)]
 mod tests {
+    use super::phone_slot::{must_yield_to_connected_device, PHONE_SWITCH_GRANT_TTL};
     use super::*;
 
     #[test]
@@ -3492,63 +3669,21 @@ mod tests {
     }
 
     #[test]
-    fn fresh_pairing_is_recorded_under_the_canonical_identity() {
-        let private = address("61:B7:33:1C:77:95");
-        let identity = address("A8:AB:B5:AB:02:ED");
-        let paired_at = Instant::now();
-        let mut pairings = HashMap::from([(private, paired_at - Duration::from_secs(1))]);
-
-        let _ = update_recent_pairing(&mut pairings, private, identity, true, paired_at);
-
-        assert_eq!(pairings, HashMap::from([(identity, paired_at)]));
-    }
-
-    #[test]
-    fn unpairing_removes_private_and_canonical_pairing_keys() {
-        let private = address("61:B7:33:1C:77:95");
-        let identity = address("A8:AB:B5:AB:02:ED");
-        let paired_at = Instant::now();
-        let mut pairings = HashMap::from([(private, paired_at), (identity, paired_at)]);
-
-        let _ = update_recent_pairing(&mut pairings, private, identity, false, paired_at);
-
-        assert!(pairings.is_empty());
-    }
-
-    #[test]
-    fn duplicate_paired_snapshots_start_one_transport_recovery() {
-        let device = address("50:F2:65:EB:36:E1");
-        let paired_at = Instant::now();
-        let mut pairings = HashMap::new();
-
-        assert!(update_recent_pairing(
-            &mut pairings,
-            device,
-            device,
-            true,
-            paired_at
-        ));
-        assert!(!update_recent_pairing(
-            &mut pairings,
-            device,
-            device,
-            true,
-            paired_at + Duration::from_millis(1)
-        ));
-    }
-
-    #[test]
-    fn connected_device_wins_over_one_that_connects_on_its_own() {
-        let iphone = address("A8:AB:B5:AB:02:ED");
-        let android = address("0C:C4:13:31:CB:4D");
-        let now = Instant::now();
-        let yields =
-            |peers: &[Address]| must_yield_to_connected_device(android, peers, None, None, now);
-
-        assert!(!yields(&[]));
-        assert!(!yields(&[android]));
-        assert!(yields(&[iphone]));
-        assert!(yields(&[android, iphone]));
+    fn only_a_lost_iap2_session_can_cycle_a_persistent_le_only_link_once() {
+        let mut startup = HalfOpenRepair::new(false);
+        let mut recovery = HalfOpenRepair::new(true);
+        for _ in 0..5 {
+            assert!(!startup.should_disconnect(true, false));
+            assert!(!recovery.should_disconnect(true, true));
+        }
+        assert!(!recovery.should_disconnect(true, false));
+        assert!(!recovery.should_disconnect(false, false));
+        assert!(!recovery.should_disconnect(true, false));
+        assert!(!recovery.should_disconnect(true, false));
+        assert!(recovery.should_disconnect(true, false));
+        for _ in 0..5 {
+            assert!(!recovery.should_disconnect(true, false));
+        }
     }
 
     #[test]
@@ -3581,43 +3716,36 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn picked_or_freshly_paired_device_replaces_the_connected_one() {
-        let iphone = address("A8:AB:B5:AB:02:ED");
-        let android = address("0C:C4:13:31:CB:4D");
-        let now = Instant::now();
-        let yields = |paired_at, grant, now| {
-            must_yield_to_connected_device(android, &[iphone], paired_at, grant, now)
-        };
-        let grant_for = |address| {
-            Some(DeviceGrant {
-                address,
-                expires_at: now + PHONE_SWITCH_GRANT_TTL,
-            })
-        };
-
-        assert!(!yields(None, grant_for(android), now));
-        assert!(yields(None, grant_for(iphone), now));
-        assert!(yields(
-            None,
-            grant_for(android),
-            now + PHONE_SWITCH_GRANT_TTL
-        ));
-        assert!(!yields(Some(now), None, now + Duration::from_secs(5)));
-        assert!(yields(Some(now), None, now + FRESH_PAIR_WINDOW));
+    #[tokio::test]
+    async fn device_monitors_include_snapshot_and_ignore_duplicate_adds() {
+        let peer = address("AA:BB:CC:DD:EE:01");
+        let live = futures::stream::iter([
+            AdapterEvent::DeviceAdded(peer),
+            AdapterEvent::DeviceRemoved(peer),
+            AdapterEvent::DeviceAdded(peer),
+        ]);
+        let mut events = device_monitor_events(vec![peer], live);
+        assert!(
+            matches!(events.next().await, Some((AdapterEvent::DeviceAdded(a), true)) if a == peer)
+        );
+        assert!(
+            matches!(events.next().await, Some((AdapterEvent::DeviceRemoved(a), false)) if a == peer)
+        );
+        assert!(
+            matches!(events.next().await, Some((AdapterEvent::DeviceAdded(a), false)) if a == peer)
+        );
+        assert!(events.next().await.is_none());
     }
 
-    #[test]
-    fn address_promotion_preserves_the_newest_pairing_timestamp() {
-        let private = address("61:B7:33:1C:77:95");
-        let identity = address("A8:AB:B5:AB:02:ED");
-        let older = Instant::now() - Duration::from_secs(2);
-        let newer = Instant::now();
-        let mut pairings = HashMap::from([(private, newer), (identity, older)]);
+    #[tokio::test]
+    async fn disconnect_cancels_recovery_without_a_live_session() {
+        let peer = address("AA:BB:CC:DD:EE:01");
+        let task = tokio::spawn(std::future::pending::<()>());
+        let reconnects = Arc::new(Mutex::new(HashMap::from([(peer, task)])));
+        let connections = Arc::new(Mutex::new(Vec::new()));
 
-        promote_recent_pairing(&mut pairings, private, identity);
-
-        assert_eq!(pairings, HashMap::from([(identity, newer)]));
+        assert!(!BluetoothDaemon::stop_iap2_for_disconnect(peer, &connections, &reconnects).await);
+        assert!(reconnects.lock().await.is_empty());
     }
 
     #[test]
@@ -3680,6 +3808,89 @@ mod tests {
     }
 
     #[test]
+    fn macos_fresh_pair_retries_after_stalled_authentication() {
+        let timeout = BluetoothDaemon::MACOS_CONNECTOR_PROBE_TIMEOUT;
+        let released = Duration::from_millis(30_158);
+        let mut starts = vec![Duration::ZERO];
+        for (attempt, spent) in [timeout, timeout, timeout, Duration::ZERO]
+            .into_iter()
+            .enumerate()
+        {
+            let elapsed = starts[attempt] + spent;
+            let Some(delay) = fresh_pair_retry_delay(attempt, true, elapsed) else {
+                break;
+            };
+            starts.push(elapsed + delay);
+        }
+        assert!(
+            starts.iter().any(|start| *start > released),
+            "no probe after the pairing ACL was released at {released:?}, starts: {starts:?}"
+        );
+        assert_eq!(starts, [0, 6, 14, 26, 32].map(Duration::from_secs));
+        assert_eq!(fresh_pair_retry_delay(4, true, starts[4]), None);
+    }
+
+    #[test]
+    fn only_macos_gets_a_late_probe_even_when_every_dial_fails_immediately() {
+        let mut elapsed = Duration::ZERO;
+        for (attempt, expected) in [2, 4, 8].into_iter().enumerate() {
+            let delay = Duration::from_secs(expected);
+            assert_eq!(fresh_pair_retry_delay(attempt, false, elapsed), Some(delay));
+            assert_eq!(fresh_pair_retry_delay(attempt, true, elapsed), Some(delay));
+            elapsed += delay;
+        }
+        assert_eq!(fresh_pair_retry_delay(3, false, elapsed), None);
+        elapsed += fresh_pair_retry_delay(3, true, elapsed).unwrap();
+        assert_eq!(elapsed, Duration::from_secs(32));
+        assert_eq!(fresh_pair_retry_delay(4, true, elapsed), None);
+    }
+
+    #[tokio::test]
+    async fn mac_probe_without_callback_keeps_the_late_retry_armed() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = KnownMacOSConnectors::load(root.path().join("connectors.json")).await;
+        let mac = address("02:00:00:00:00:01");
+        let slot = Mutex::new(PhoneSlot::default());
+        let cancel = slot
+            .lock()
+            .await
+            .observe_pairing(&mut HashMap::new(), mac, mac, true)
+            .unwrap();
+
+        let probe = || BluetoothDaemon::finish_fresh_mac_probe(mac, &slot, &registry, &cancel);
+        assert_eq!(
+            probe().await,
+            Some(ConnectionOutcome::WaitingForMacConnector)
+        );
+        assert!(registry.contains(mac).await);
+        assert!(slot.lock().await.can_probe_fresh_mac(mac, &[], 4));
+
+        slot.lock().await.session_started(mac);
+        assert_eq!(probe().await, Some(ConnectionOutcome::Connected));
+        slot.lock().await.disconnect(mac);
+        registry.forget(&[mac]).await;
+        assert_eq!(probe().await, None);
+        assert!(!registry.contains(mac).await);
+    }
+
+    #[tokio::test]
+    async fn forget_without_a_pairing_event_cancels_the_pending_mac_probe() {
+        let root = tempfile::tempdir().unwrap();
+        let registry =
+            KnownMacOSConnectors::load(root.path().join("known-macos-connectors.json")).await;
+        let mac = address("02:00:00:00:00:01");
+        let mut slot = PhoneSlot::default();
+        let mut recent = HashMap::new();
+        let cancel = slot.observe_pairing(&mut recent, mac, mac, true).unwrap();
+        let slot = Mutex::new(slot);
+        BluetoothDaemon::finish_unpair(Ok(()), &[mac], &slot, &Mutex::new(recent), &registry)
+            .await
+            .unwrap();
+        assert!(cancel.is_cancelled());
+        assert!(!slot.lock().await.can_probe_fresh_mac(mac, &[], 4));
+    }
+
+    #[test]
     fn macos_metadata_triggers_connector_transport_recovery() {
         assert!(metadata_identifies_computer(
             Some("computer"),
@@ -3716,6 +3927,89 @@ mod tests {
             Some("Astrid"),
             Some("Astrid")
         ));
+    }
+
+    #[tokio::test]
+    async fn late_explicit_mac_probe_cannot_restore_a_forgotten_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("connectors.json");
+        let registry = KnownMacOSConnectors::load(path.clone()).await;
+        let mac = address("02:00:00:00:00:01");
+        let slot = Mutex::new(PhoneSlot::default());
+        let recent = Mutex::new(HashMap::new());
+        let complete =
+            || BluetoothDaemon::finish_explicit_mac_probe(mac, &slot, &recent, &registry);
+
+        slot.lock().await.startup_bonds.insert(mac);
+        complete().await;
+        assert!(registry.contains(mac).await);
+
+        let in_flight = complete();
+        BluetoothDaemon::finish_unpair(Ok(()), &[mac], &slot, &recent, &registry)
+            .await
+            .unwrap();
+        in_flight.await;
+        assert!(!registry.contains(mac).await);
+        assert!(!KnownMacOSConnectors::load(path).await.contains(mac).await);
+
+        assert!(slot
+            .lock()
+            .await
+            .observe_pairing(&mut *recent.lock().await, mac, mac, true)
+            .is_some());
+        complete().await;
+        assert!(registry.contains(mac).await);
+    }
+
+    #[tokio::test]
+    async fn explicit_unpair_forgets_macos_aliases_without_a_pairing_event() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("known-macos-connectors.json");
+        let registry = KnownMacOSConnectors::load(path.clone()).await;
+        let requested = address("61:B7:33:1C:77:95");
+        let object = address("7E:95:20:98:9D:13");
+        let identity = address("50:F2:65:EB:36:E1");
+        let other = address("D8:3A:DD:31:B0:49");
+        for peer in [requested, object, identity, other] {
+            registry.remember(peer).await;
+        }
+
+        BluetoothDaemon::finish_unpair(
+            Ok(()),
+            &[requested, object, identity],
+            &Mutex::new(PhoneSlot::default()),
+            &Mutex::new(HashMap::new()),
+            &registry,
+        )
+        .await
+        .unwrap();
+
+        let reloaded = KnownMacOSConnectors::load(path).await;
+        for state in [&reloaded, &registry] {
+            assert_eq!(*state.peers.lock().await, HashSet::from([other]));
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_unpair_preserves_macos_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("known-macos-connectors.json");
+        let registry = KnownMacOSConnectors::load(path.clone()).await;
+        let peer = address("50:F2:65:EB:36:E1");
+        registry.remember(peer).await;
+
+        let result = BluetoothDaemon::finish_unpair(
+            Err(anyhow::anyhow!("RemoveDevice failed").into()),
+            &[peer],
+            &Mutex::new(PhoneSlot::default()),
+            &Mutex::new(HashMap::new()),
+            &registry,
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert!(registry.contains(peer).await);
+        assert!(KnownMacOSConnectors::load(path).await.contains(peer).await);
     }
 
     #[tokio::test]

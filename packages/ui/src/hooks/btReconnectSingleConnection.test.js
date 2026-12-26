@@ -14,6 +14,8 @@ const originals = {
 };
 const storage = new Map();
 const sentMethods = [];
+const dialed = [];
+let connectStatus;
 let socket;
 let runWatchdog;
 let nocturned;
@@ -30,7 +32,8 @@ class FakeWebSocket {
   }
 
   send(raw) {
-    const { id, method } = JSON.parse(raw);
+    const { id, method, params } = JSON.parse(raw);
+    if (method === "bluetooth.device.connect") dialed.push(params.address);
     sentMethods.push(method);
     const payload =
       method === "bluetooth.devices.list"
@@ -39,9 +42,11 @@ class FakeWebSocket {
             { address: ANDROID, connected: false, paired: true },
           ]
         : {};
-    queueMicrotask(() =>
-      this.receive({ type: "response", id, result: { payload } }),
-    );
+    const result =
+      method === "bluetooth.device.connect" && connectStatus
+        ? { status: connectStatus }
+        : { payload };
+    queueMicrotask(() => this.receive({ type: "response", id, result }));
   }
 
   close() {}
@@ -129,5 +134,47 @@ describe("automatic reconnect with one phone connected", () => {
     await Bun.sleep(PAST_INITIAL_DELAY_MS);
 
     expect(dialCount()).toBe(1);
+  });
+
+  it("repairs a sole Bluetooth link without remembering a pending handoff", async () => {
+    nocturned.stopBtReconnect();
+    storage.set(REMEMBERED_KEY, ANDROID);
+    connectStatus = "waiting_for_ios";
+    await nocturned.attemptBtReconnect();
+    expect(dialed.at(-1)).toBe(IPHONE);
+    expect(storage.get(REMEMBERED_KEY)).toBe(ANDROID);
+    connectionEvent("connection_established", IPHONE, "iap2");
+    expect(storage.get(REMEMBERED_KEY)).toBe(IPHONE);
+  });
+
+  it("keeps an explicit disconnect quiet even if the BLE link remains", async () => {
+    nocturned.stopBtReconnect();
+    storage.set(REMEMBERED_KEY, IPHONE);
+    connectionEvent("connection_established", IPHONE, "iap2");
+    const before = dialCount();
+    socket.receive({
+      type: "event",
+      topic: "bluetooth.connection",
+      data: {
+        event: "connection_closed",
+        device: IPHONE,
+        connection_type: "iap2",
+        initiated_by: "user",
+      },
+    });
+    runWatchdog();
+    await Bun.sleep(PAST_INITIAL_DELAY_MS);
+    expect(dialCount()).toBe(before);
+    expect(storage.has(REMEMBERED_KEY)).toBe(false);
+  });
+
+  it("does not redial after a disconnect timeout without a close event", async () => {
+    const before = dialCount();
+    storage.set(REMEMBERED_KEY, IPHONE);
+    await expect(nocturned.disconnectBluetoothDevice(IPHONE)).rejects.toThrow();
+    runWatchdog();
+    await Bun.sleep(20);
+    expect(dialCount()).toBe(before);
+    expect(storage.has(REMEMBERED_KEY)).toBe(false);
   });
 });

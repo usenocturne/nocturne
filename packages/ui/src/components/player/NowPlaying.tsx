@@ -141,7 +141,6 @@ function NowPlaying({
   const lastWheelEventRef = useRef(0);
   const wheelDeltaAccumulatorRef = useRef(0);
   const containerRef = useRef<HTMLDivElement>(null);
-  const currentTrackIdRef = useRef<string | null>(null);
   const prevVolumeRef = useRef<number | null>(null);
   const manualVolumeChangeRef = useRef(false);
   const latestPhoneVolumeRef = useRef<number | null>(null);
@@ -241,7 +240,11 @@ function NowPlaying({
         currentPlayback.device.volume_percent ?? undefined,
       );
     }
-  }, [currentPlayback?.device?.volume_percent, updateVolumeFromDevice]);
+  }, [
+    currentPlayback?.device?.id,
+    currentPlayback?.device?.volume_percent,
+    updateVolumeFromDevice,
+  ]);
 
   const roundDownToSupportedSpeed = useCallback((speed: unknown) => {
     if (typeof speed !== "number" || !isFinite(speed) || speed <= 0) {
@@ -355,8 +358,11 @@ function NowPlaying({
       }
     });
 
+    return unsubscribe;
+  }, [isPhoneMedia, isSmartphoneDevice, showVolumeOverlay]);
+
+  useEffect(() => {
     return () => {
-      unsubscribe();
       if (volumeTimerRef.current) {
         clearTimeout(volumeTimerRef.current);
       }
@@ -364,7 +370,7 @@ function NowPlaying({
         clearTimeout(volumeHideTimerRef.current);
       }
     };
-  }, [isPhoneMedia, isSmartphoneDevice, showVolumeOverlay]);
+  }, []);
 
   useEffect(() => {
     if (prevVolumeRef.current === null) {
@@ -945,21 +951,17 @@ function NowPlaying({
 
   useEffect(() => {
     if (likeTarget.source === "phone_media") {
-      currentTrackIdRef.current = likeIdentity;
       setIsLiked(likeTarget.liked);
       setIsCheckingLike(false);
       return;
     }
 
     if (!likeTarget.reference) {
-      currentTrackIdRef.current = null;
       setIsLiked(false);
       setIsCheckingLike(false);
       return;
     }
 
-    if (likeIdentity === currentTrackIdRef.current) return;
-    currentTrackIdRef.current = likeIdentity;
     let cancelled = false;
     setIsCheckingLike(true);
     void checkCurrentItemLiked()
@@ -1095,14 +1097,12 @@ function NowPlaying({
         await phoneMediaShuffle();
       } else {
         const newShuffleState = !shuffleEnabled;
-        setShuffleEnabled(newShuffleState);
-        await toggleShuffle(newShuffleState);
+        if (await toggleShuffle(newShuffleState)) {
+          setShuffleEnabled(newShuffleState);
+        }
       }
     } catch (error) {
       console.error("Error toggling shuffle:", error);
-      if (!isPhoneMedia) {
-        setShuffleEnabled(!shuffleEnabled);
-      }
     }
   }, [
     isPhoneMedia,
@@ -1124,8 +1124,9 @@ function NowPlaying({
               ? "track"
               : "off";
 
-        setRepeatMode(newRepeatMode);
-        await setRepeatModeApi(newRepeatMode);
+        if (await setRepeatModeApi(newRepeatMode)) {
+          setRepeatMode(newRepeatMode);
+        }
       }
     } catch (error) {
       console.error("Error toggling repeat mode:", error);

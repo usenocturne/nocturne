@@ -7,6 +7,7 @@ import type {
 
 export type RawTrack = SpotifyTrack & {
   track?: RawTrack;
+  is_playable?: boolean;
   image_url?: string;
   explicit?: boolean;
   track_number?: number;
@@ -39,6 +40,7 @@ export type TracklistContext = {
 export type TracklistItem = {
   uri: string;
   uid?: string;
+  playlistPosition?: number;
   title: string;
   subtitle: string;
   image_id?: string | null;

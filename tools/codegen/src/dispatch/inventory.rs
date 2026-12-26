@@ -1909,6 +1909,12 @@ pub const METHOD_INVENTORY: &[Method] = &[
             &[
                 f("limit", FieldKind::U32, false, "Page size."),
                 f("offset", FieldKind::U32, false, "Page offset."),
+                f(
+                    "mockingbird",
+                    FieldKind::Bool,
+                    false,
+                    "Include compact album artwork on saved tracks for Mockingbird.",
+                ),
             ],
             r#"{"limit":5,"offset":0}"#,
             "Saved tracks request.",
@@ -3552,16 +3558,7 @@ pub fn inventory(lib_src: &str) -> Result<Inventory> {
         }
         let src =
             std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-        let parsed = match syn::parse_file(&src) {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!(
-                    "    warning: dispatch: failed to parse {}: {e}",
-                    path.display()
-                );
-                continue;
-            }
-        };
+        let parsed = syn::parse_file(&src).with_context(|| format!("parse {}", path.display()))?;
         walk_items(
             &parsed.items,
             &mut wire_enums,

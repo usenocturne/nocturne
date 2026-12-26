@@ -1,6 +1,11 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import VoiceConfirmation from "./components/Listening/VoiceConfirmation";
+import { SHUFFLE_ON_INTENT } from "./components/Listening/VoiceConfirmationIntents";
+import { HardwareEvents } from "./helpers/HardwareEvents";
+import ImageStore from "./stores/ImageStore";
+import * as colors from "./utils/colorExtractor";
 import IconHeartActive48 from "./components/Icons/CarthingUIComponents/IconHeartActive48";
 import IconCheckAlt48 from "./components/Icons/CarthingUIComponents/IconCheckAlt48";
 import { IconCheckAlt } from "./components/Icons/EncoreWeb/IconCheckAlt";
@@ -115,4 +120,58 @@ describe("Mockingbird presentation and hardware contracts", () => {
       false,
     );
   });
+});
+
+test("the voice shuffle confirmation sizes the active dot to the 96px icon", () => {
+  const markup = renderToStaticMarkup(
+    createElement(VoiceConfirmation, { intent: SHUFFLE_ON_INTENT }),
+  );
+  expect(markup).toContain('style="width:96px"');
+});
+
+test("a repeated color request leaves the pending cover unpainted until extraction completes", async () => {
+  const store = new ImageStore({}, {});
+  const url = "/images/cover.png";
+  let finish;
+  const extractor = spyOn(colors, "extractColorsFromImage").mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+  );
+  try {
+    const pending = store.loadColor(url);
+    await store.loadColor(url);
+    expect(store.colors.has(url)).toBe(false);
+    finish(["#ffffff", "#123456"]);
+    await pending;
+    expect(extractor).toHaveBeenCalledTimes(1);
+    expect(store.colors.get(url)).toEqual([18, 52, 86]);
+  } finally {
+    extractor.mockRestore();
+  }
+});
+
+test("suspending hardware listeners releases a held dial without activating it", () => {
+  const previous = globalThis.document;
+  globalThis.document = new EventTarget();
+  const input = new HardwareEvents();
+  const actions = [];
+  input.onDialButtonDown(() => actions.push("down"));
+  input.onDialButtonUp(() => actions.push("up"));
+  input.onDialPress(() => actions.push("activate"));
+  try {
+    const key = {
+      code: "Enter",
+      preventDefault() {},
+      stopImmediatePropagation() {},
+    };
+    input.keyDownEventHandler(key);
+    input.stopListening();
+    input.keyUpEventHandler(key);
+    expect(actions).toEqual(["down", "up"]);
+  } finally {
+    input.stopListening();
+    globalThis.document = previous;
+  }
 });

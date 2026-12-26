@@ -114,15 +114,6 @@ class ImageStore {
           this.colors.set(imageUrl, rgb);
         });
       }
-    } else if (!this.colors.has(imageUrl)) {
-      this.setColorRequested(imageUrl);
-
-      const hash = this.hashCode(imageUrl);
-      const hue = Math.abs(hash) % 360;
-      const rgb = this.hslToRgb(hue / 360, 0.4, 0.25);
-      runInAction(() => {
-        this.colors.set(imageUrl, rgb);
-      });
     }
   }
 

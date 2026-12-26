@@ -186,3 +186,10 @@ describe("maneuverDirection", () => {
     expect(maneuverDirection("Make a U-turn")).toBe("uturn");
   });
 });
+
+test("maneuvers ignore directions embedded in street names", () => {
+  expect(maneuverDirection("Continue onto Wright St")).toBe("straight");
+  expect(maneuverDirection("Turn right onto Cleft Rd")).toBe("right");
+  expect(maneuverDirection("Turn right onto Left Bank Rd")).toBe("right");
+  expect(maneuverDirection("Continue onto Right Way")).toBe("straight");
+});

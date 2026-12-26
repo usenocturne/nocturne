@@ -525,6 +525,8 @@ fn render_family_module(module: &RustModule) -> String {
     out
 }
 
+const OMITTED_WHEN_UNSET: &[(&str, &str)] = &[("SpotifyMeTracksRequest", "mockingbird")];
+
 fn render_struct(out: &mut String, item: &RustStruct) {
     out.push_str(&format!("#[derive({DERIVE_ATTR})]\n"));
     if item.fields.is_empty() {
@@ -535,6 +537,9 @@ fn render_struct(out: &mut String, item: &RustStruct) {
 
     out.push_str(&format!("pub struct {} {{\n", item.name));
     for field in &item.fields {
+        if OMITTED_WHEN_UNSET.contains(&(item.name.as_str(), field.name.as_str())) {
+            out.push_str("  #[serde(skip_serializing_if = \"Option::is_none\")]\n");
+        }
         out.push_str(&format!(
             "  pub {}: {},\n",
             rust_field_ident(&field.name),

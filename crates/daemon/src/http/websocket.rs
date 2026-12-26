@@ -1,4 +1,5 @@
 use crate::app::{AppMessage, AppMessagePriority};
+use crate::audio::WakeWordCommand;
 use crate::error::Result;
 use crate::hardware::ImageCache;
 use crate::http::image_fetch::PendingImageFetches;
@@ -401,6 +402,16 @@ impl AppReadyRegistry {
         })
     }
 
+    fn voice_locked(&self) -> bool {
+        self.active_route
+            .as_ref()
+            .and_then(|route| self.entries.get(route))
+            .is_some_and(|entry| {
+                !matches!(entry.data["platform"].as_str(), Some("ios" | "android"))
+                    || entry.data["subscribed"] != true
+            })
+    }
+
     fn is_active(&self, route: &str) -> bool {
         self.active_route.as_deref() == Some(route)
     }
@@ -494,6 +505,7 @@ static APP_LAUNCH_PUBLICATION_LOCK: Mutex<()> = Mutex::const_new(());
 pub struct WebSocketServer {
     connections: Arc<RwLock<HashMap<String, WebSocketConnection>>>,
     app_manager_tx: mpsc::UnboundedSender<AppMessage>,
+    wakeword_tx: mpsc::UnboundedSender<WakeWordCommand>,
     port: u16,
     image_cache: Arc<Mutex<ImageCache>>,
     pending_image_fetches: Mutex<PendingImageFetches>,
@@ -502,6 +514,20 @@ pub struct WebSocketServer {
     last_playback_active: Arc<AtomicBool>,
     pairing_window_lock: Arc<Mutex<()>>,
     pairing_window_requested: Arc<AtomicBool>,
+}
+
+async fn accept_with_retry<T, F: std::future::Future<Output = std::io::Result<T>>>(
+    mut accept: impl FnMut() -> F,
+) -> T {
+    loop {
+        match accept().await {
+            Ok(client) => return client,
+            Err(error) => {
+                warn!(%error, "WebSocket accept failed, retrying");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
 }
 
 impl WebSocketServer {
@@ -534,12 +560,14 @@ impl WebSocketServer {
 
     pub fn new(
         app_manager_tx: mpsc::UnboundedSender<AppMessage>,
+        wakeword_tx: mpsc::UnboundedSender<WakeWordCommand>,
         port: u16,
         image_cache: Arc<Mutex<ImageCache>>,
     ) -> Self {
         Self {
             connections: Arc::new(RwLock::new(HashMap::new())),
             app_manager_tx,
+            wakeword_tx,
             port,
             image_cache,
             pending_image_fetches: Mutex::new(PendingImageFetches::default()),
@@ -642,7 +670,8 @@ impl WebSocketServer {
         let listener = TcpListener::bind(format!("127.0.0.1:{}", self.port)).await?;
         info!("WebSocket server listening on port {}", self.port);
 
-        while let Ok((stream, addr)) = listener.accept().await {
+        loop {
+            let (stream, addr) = accept_with_retry(|| listener.accept()).await;
             let server = Arc::clone(&self);
             tokio::spawn(async move {
                 if let Err(e) = server.handle_connection(stream, addr).await {
@@ -650,8 +679,6 @@ impl WebSocketServer {
                 }
             });
         }
-
-        Ok(())
     }
 
     async fn handle_connection(&self, stream: TcpStream, addr: SocketAddr) -> Result<()> {
@@ -1173,8 +1200,8 @@ impl WebSocketServer {
                     use dbus::blocking::Connection;
                     use std::time::Duration;
 
-                    let devices_result =
-                        (|| -> std::result::Result<BluetoothDevicesListResponse, String> {
+                    let read_devices =
+                        || -> std::result::Result<BluetoothDevicesListResponse, String> {
                             let conn = Connection::new_system().map_err(|e| e.to_string())?;
                             let proxy = conn.with_proxy("org.bluez", "/", Duration::from_secs(1));
                             let objects = proxy.get_managed_objects().map_err(|e| e.to_string())?;
@@ -1279,7 +1306,12 @@ impl WebSocketServer {
                                 payload: devices,
                                 r#type: "bluetooth_device_list".to_string(),
                             })
-                        })();
+                        };
+                    let devices_result = tokio::task::spawn_blocking(read_devices)
+                        .await
+                        .unwrap_or_else(|error| {
+                            Err(format!("Bluetooth device listing failed: {error}"))
+                        });
 
                     match devices_result {
                         Ok(response) => self.send_typed_response(id, response).await,
@@ -1811,15 +1843,13 @@ impl WebSocketServer {
 
     pub async fn clear_app_ready_for_route(&self, route: &str) {
         self.fail_image_fetches_for_route(route).await;
-        let (was_active, promoted) = {
-            let mut registry = self.app_ready_registry.write().await;
-            let was_active = registry.is_active(route);
-            let promoted = registry.remove(route);
-            (was_active, promoted)
-        };
+        let mut registry = self.app_ready_registry.write().await;
+        let was_active = registry.is_active(route);
+        let promoted = registry.remove(route);
         if !was_active {
             return;
         }
+        self.sync_voice_lock(&registry);
         self.last_playback_active.store(false, Ordering::Relaxed);
 
         if let Some(active_app) = promoted {
@@ -1829,11 +1859,28 @@ impl WebSocketServer {
             );
             self.send_event_to_clients("app.ready".to_string(), active_app.data)
                 .await;
+        } else {
+            self.send_event_to_clients(
+                "subscription.updated".into(),
+                serde_json::json!({ "entitlements_verified": false, "is_admin": false }),
+            )
+            .await;
         }
     }
 
-    pub async fn has_ready_app_session(&self) -> bool {
-        self.app_ready_registry.read().await.active().is_some()
+    fn sync_voice_lock(&self, registry: &AppReadyRegistry) {
+        if self
+            .wakeword_tx
+            .send(WakeWordCommand::SessionLocked(registry.voice_locked()))
+            .is_err()
+        {
+            warn!("Wake word listener unavailable during app session change");
+        }
+    }
+
+    pub async fn has_voice_session(&self) -> bool {
+        let registry = self.app_ready_registry.read().await;
+        registry.active_route.is_some() && !registry.voice_locked()
     }
 
     pub fn playback_active_flag(&self) -> Arc<AtomicBool> {
@@ -1852,12 +1899,20 @@ impl WebSocketServer {
         route: Option<&str>,
         source_peer: Option<&str>,
     ) {
-        if topic == "app.ready" {
-            self.app_ready_registry
-                .write()
-                .await
-                .register(route, source_peer, data.clone());
-        } else if let Some(route) = route {
+        if topic == "app.ready" || topic == "subscription.updated" {
+            let mut registry = self.app_ready_registry.write().await;
+            if topic == "app.ready" {
+                registry.register(route, source_peer, data.clone());
+            } else if registry.is_active(route.unwrap_or(UNSCOPED_APP_ROUTE)) {
+                registry.update_active(&data);
+            } else {
+                return;
+            }
+            self.sync_voice_lock(&registry);
+            self.send_event_to_clients(topic, data).await;
+            return;
+        }
+        if let Some(route) = route {
             let registry = self.app_ready_registry.read().await;
             if registry.active_route.is_some() && !registry.is_active(route) {
                 debug!(route, %topic, "Ignoring event from inactive app connection");
@@ -1865,9 +1920,7 @@ impl WebSocketServer {
             }
         }
 
-        if topic == "subscription.updated" {
-            self.app_ready_registry.write().await.update_active(&data);
-        } else if topic == "media.now_playing.update" || topic == "media.nowPlaying.update" {
+        if topic == "media.now_playing.update" || topic == "media.nowPlaying.update" {
             if let Some(active) = playback_active_from_now_playing(&data) {
                 self.last_playback_active.store(active, Ordering::Relaxed);
             }
@@ -1919,10 +1972,111 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn accept_retries_after_aborted_connection() {
+        let mut attempts = [Err(std::io::ErrorKind::ConnectionAborted.into()), Ok(42)].into_iter();
+        let client = accept_with_retry(|| std::future::ready(attempts.next().unwrap())).await;
+        assert_eq!(client, 42);
+    }
+
+    #[tokio::test]
+    async fn wake_word_follows_the_active_phone_and_subscription() {
+        let (app_tx, _app_rx) = mpsc::unbounded_channel();
+        let (voice_tx, mut voice_rx) = mpsc::unbounded_channel();
+        let server = WebSocketServer::new(
+            app_tx,
+            voice_tx,
+            0,
+            Arc::new(Mutex::new(ImageCache::with_dir(std::env::temp_dir()))),
+        );
+        let ready = |platform: &str| serde_json::json!({"platform": platform, "subscribed": true});
+        server
+            .broadcast_event_from_route("app.ready".into(), ready("ios"), Some("phone"), None)
+            .await;
+        assert!(server.has_voice_session().await);
+        server
+            .broadcast_event_from_route("app.ready".into(), ready("web"), Some("pi"), None)
+            .await;
+        assert!(!server.has_voice_session().await);
+        server.clear_app_ready_for_route("pi").await;
+        assert!(server.has_voice_session().await);
+        for subscribed in [false, true] {
+            server
+                .broadcast_event_from_route(
+                    "subscription.updated".into(),
+                    serde_json::json!({"subscribed": subscribed}),
+                    Some("phone"),
+                    None,
+                )
+                .await;
+            assert_eq!(server.has_voice_session().await, subscribed);
+        }
+        for expected in [false, true, false, true, false] {
+            assert!(
+                matches!(voice_rx.try_recv(), Ok(WakeWordCommand::SessionLocked(locked)) if locked == expected)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_ready_route_can_grant_phone_permissions() {
+        let server = WebSocketServer::new(
+            mpsc::unbounded_channel().0,
+            mpsc::unbounded_channel().0,
+            0,
+            Arc::new(Mutex::new(ImageCache::with_dir(std::env::temp_dir()))),
+        );
+        let (tx, mut rx) = mpsc::channel(8);
+        server.connections.write().await.insert(
+            "kiosk".into(),
+            WebSocketConnection {
+                id: "kiosk".into(),
+                addr: "127.0.0.1:1234".parse().unwrap(),
+                tx,
+                disconnect: CancellationToken::new(),
+            },
+        );
+        let grant = serde_json::json!({"is_admin": true, "entitlements_verified": true});
+        let publish = |topic: &str, route: &'static str| {
+            server.broadcast_event_from_route(topic.into(), grant.clone(), Some(route), None)
+        };
+        publish("subscription.updated", "phone").await;
+        assert!(rx.try_recv().is_err(), "update before app.ready");
+        publish("app.ready", "phone").await;
+        publish("app.ready", "other").await;
+        publish("subscription.updated", "phone").await;
+        server.clear_app_ready_for_route("other").await;
+        for _ in 0..3 {
+            assert!(
+                matches!(rx.try_recv(), Ok(WebSocketMessage::Event { topic, data, .. })
+                if topic == "app.ready" && data == grant)
+            );
+        }
+        server.clear_app_ready_for_route("other").await;
+        assert!(
+            rx.try_recv().is_err(),
+            "a late close displaced the surviving phone"
+        );
+
+        server.clear_app_ready_for_route("phone").await;
+        let Ok(WebSocketMessage::Event { topic, data, .. }) = rx.try_recv() else {
+            panic!("the last app session ended without revoking phone permissions");
+        };
+        assert_eq!(topic, "subscription.updated");
+        assert_eq!(data["entitlements_verified"], false);
+        assert_eq!(data["is_admin"], false);
+        publish("subscription.updated", "phone").await;
+        assert!(
+            rx.try_recv().is_err(),
+            "the retired route restored its grants"
+        );
+    }
+
+    #[tokio::test]
     async fn full_client_queue_disconnects_only_the_slow_client_and_preserves_order() {
         let (app_tx, _app_rx) = mpsc::unbounded_channel();
         let server = WebSocketServer::new(
             app_tx,
+            mpsc::unbounded_channel().0,
             0,
             Arc::new(Mutex::new(ImageCache::with_dir(std::env::temp_dir()))),
         );
@@ -1971,6 +2125,7 @@ mod tests {
         let cache_dir = std::env::temp_dir().join(format!("nocturne-images-{}", Uuid::new_v4()));
         let server = WebSocketServer::new(
             app_tx,
+            mpsc::unbounded_channel().0,
             0,
             Arc::new(Mutex::new(ImageCache::with_dir(cache_dir))),
         );
@@ -2025,6 +2180,7 @@ mod tests {
         let (app_tx, _app_rx) = mpsc::unbounded_channel();
         let server = WebSocketServer::new(
             app_tx,
+            mpsc::unbounded_channel().0,
             0,
             Arc::new(Mutex::new(ImageCache::with_dir(std::env::temp_dir()))),
         );
@@ -2183,6 +2339,22 @@ mod tests {
 
             assert!(params["uid"].is_null());
             assert!(params["context_uri"].is_null());
+        }
+    }
+
+    #[test]
+    fn saved_tracks_preserve_mockingbird_artwork_opt_in_and_legacy_payload() {
+        for platform in [Some("ios"), Some("macos"), Some("android"), Some("web")] {
+            for params in [
+                serde_json::json!({"limit": 20, "offset": 0}),
+                serde_json::json!({"limit": 20, "offset": 20, "mockingbird": true}),
+            ] {
+                let (_, forwarded) =
+                    companion_music_request("spotify.me.tracks", params.clone(), platform)
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(forwarded, params);
+            }
         }
     }
 

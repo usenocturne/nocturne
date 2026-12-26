@@ -63,7 +63,10 @@ const VoiceConfirmation = ({
     case SHUFFLE_ON_INTENT:
       return (
         <div data-testid="shuffle-confirmation">
-          <IconShuffleActive className={styles.confirmationIcon} />
+          <IconShuffleActive
+            iconSize={96}
+            className={styles.confirmationIcon}
+          />
         </div>
       );
     case SHUFFLE_OFF_INTENT:

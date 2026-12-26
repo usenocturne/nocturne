@@ -61,9 +61,15 @@ The image proxy must normalize bare image base64 before its local-URL check, bec
 
 The parent Nocturne hook is the only owner of initial Spotify library loading, and Mockingbird consumes that `spotifyData` prop rather than issuing a second startup batch. When this skin is enabled, the parent prefetches up to 50 playlists, 20 artists, and 20 shows so the shelf's More categories have inventory without depending on hidden Nocturne section navigation. Its playback polling fallback waits for `app.ready`. A Bluetooth connection can precede the usable companion route during first-time iOS pairing, so it is not an RPC readiness signal.
 
-Mockingbird preserves its Spotify heart controls, including local files, but its `other_media` Now Playing layout uses spacers at both outer positions. Phone-media feedback remains exclusive to the main Nocturne UI.
+Preserve playlist order and repeats. Advance fetches by the raw page span, but count playback positions across returned rows, skipping `is_playable: false`. A short page with matching offset, requested limit and stable total omits entries without track data. They take no playback position. Keep returned gaps and missing playability flags in the count. Use the track URI for explicitly unavailable rows. If a short page lacks those bounds, the offset jumps or the total changes, use URIs from that page onward. A URI cannot distinguish repeated copies, and the wire cannot identify an omitted playable track or a reorder with the same total.
 
-Artist tracklists request `spotify.artist.top_tracks` with `mockingbird: true`. Companion implementations use this flag to retain or enrich each track's album metadata, which supplies the album subtitle and artwork in the artist view. Keep the flag in the canonical wire schema so daemon request normalization does not remove it. Spotify can still return an album URI with an empty name for releases outside the artist's discography response, so `TracklistStore` backfills only those missing albums through `spotify.album.get`.
+Bluetooth device snapshots drive the visible list. Leave automatic reconnect ownership to the WebSocket singleton. Use its shared disconnect helper even when only the BLE link remains.
+
+The first muted report for a Spotify Connect output resets the dial immediately, even during the local volume debounce. Repeated reports of the same zero must not reset an upward turn.
+
+Mockingbird preserves its Spotify heart controls, including local files, but its `other_media` Now Playing layout uses spacers at both outer positions. Phone-media feedback remains exclusive to the main Nocturne UI. The dial must never seek phone media. Episode saves and tracklist hearts pass complete Spotify URIs to the shared library controls so the companion can distinguish episodes, albums, playlists, artists and shows from bare track ids.
+
+Artist tracklists request `spotify.artist.top_tracks` and Liked Songs requests every page of `spotify.me.tracks` with `mockingbird: true`. Companion implementations use this flag to retain or enrich each track's album metadata, which supplies the album subtitle and artwork in the artist view. Keep the flag in the canonical wire schema so daemon request normalization does not remove it. Spotify can still return an album URI with an empty name for releases outside the artist's discography response, so `TracklistStore` backfills only those missing albums through `spotify.album.get`.
 
 ## KEY DIFFERENCES FROM NOCTURNE UI
 

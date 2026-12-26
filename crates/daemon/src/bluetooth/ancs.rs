@@ -16,10 +16,15 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::{sync::mpsc, task::JoinHandle, time::Instant};
+use tokio::{
+    sync::{mpsc, Mutex},
+    task::JoinHandle,
+    time::Instant,
+};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+use super::{GenericConnection, PhoneSlot};
 use crate::http::WebSocketServer;
 
 const ANCS_SERVICE: Uuid = Uuid::from_u128(0x7905F431_B5CE_4E99_A40F_4B1E122D00D0);
@@ -132,12 +137,25 @@ struct AttachedMonitorSession {
 }
 
 impl AncsMonitor {
-    pub fn start(adapter: Adapter, websocket: Arc<WebSocketServer>) -> (AncsManager, Self) {
+    pub(super) fn start(
+        adapter: Adapter,
+        websocket: Arc<WebSocketServer>,
+        phone_slot: Arc<Mutex<PhoneSlot>>,
+        spp: Arc<Mutex<Vec<GenericConnection>>>,
+    ) -> (AncsManager, Self) {
         let shutdown = CancellationToken::new();
         let task_shutdown = shutdown.clone();
         let (commands, command_rx) = mpsc::channel(MONITOR_COMMAND_CAP);
         let task = tokio::spawn(async move {
-            run_monitor(adapter, websocket, task_shutdown, command_rx).await;
+            run_monitor(
+                adapter,
+                websocket,
+                task_shutdown,
+                command_rx,
+                phone_slot,
+                spp,
+            )
+            .await;
         });
         (
             AncsManager { commands },
@@ -169,6 +187,8 @@ async fn run_monitor(
     websocket: Arc<WebSocketServer>,
     shutdown: CancellationToken,
     mut commands: mpsc::Receiver<MonitorCommand>,
+    phone_slot: Arc<Mutex<PhoneSlot>>,
+    spp: Arc<Mutex<Vec<GenericConnection>>>,
 ) {
     let mut active: Option<ActiveMonitorSession> = None;
     let mut attached = Vec::<AttachedMonitorSession>::new();
@@ -182,11 +202,18 @@ async fn run_monitor(
             _ = shutdown.cancelled() => break,
             _ = auto_discovery.tick(), if attached.is_empty() && auto_discovery_task.is_none() => {
                 let task_adapter = adapter.clone();
+                let slot = phone_slot.clone();
+                let spp = spp.clone();
                 let task_result_tx = auto_result_tx.clone();
                 auto_discovery_generation = auto_discovery_generation.wrapping_add(1);
                 let generation = auto_discovery_generation;
                 auto_discovery_task = Some(tokio::spawn(async move {
-                    let candidate = find_autonomous_ancs_address(&task_adapter).await;
+                    let mut candidate = find_autonomous_ancs_address(&task_adapter).await;
+                    if let Some(peer) = candidate {
+                        if !autonomous_allowed(peer, &*slot.lock().await, &spp.lock().await) {
+                            candidate = None;
+                        }
+                    }
                     let _ = task_result_tx.send((generation, candidate)).await;
                 }));
             }
@@ -332,6 +359,10 @@ async fn find_autonomous_ancs_address(adapter: &Adapter) -> Option<Address> {
             None
         }
     }
+}
+
+fn autonomous_allowed(peer: Address, slot: &PhoneSlot, spp: &[GenericConnection]) -> bool {
+    spp.is_empty() && !slot.disconnected.contains(&peer)
 }
 
 fn unique_autonomous_candidate(candidates: Vec<Address>) -> Result<Option<Address>, usize> {
@@ -1268,6 +1299,23 @@ enum AncsError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn autonomous_notifications_stop_after_disconnect_or_an_spp_takeover() {
+        let peer = Address([1; 6]);
+        let mut slot = PhoneSlot::default();
+        let spp = GenericConnection {
+            connection_id: "android".to_owned(),
+            device_address: Address([2; 6]),
+            tx: mpsc::unbounded_channel().0,
+        };
+        assert!(autonomous_allowed(peer, &slot, &[]));
+        assert!(!autonomous_allowed(peer, &slot, &[spp]));
+        slot.disconnect(peer);
+        assert!(!autonomous_allowed(peer, &slot, &[]));
+        slot.pick(peer, false);
+        assert!(autonomous_allowed(peer, &slot, &[]));
+    }
 
     #[test]
     fn autonomous_monitor_requires_a_unique_iphone() {

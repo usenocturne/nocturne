@@ -196,7 +196,7 @@ export function useSpotifyWebSocket() {
 
   useEffect(() => {
     const unsubscribe = subscribeAppSubscribedState((state) => {
-      setAppSubscribed(state.subscribed);
+      setAppSubscribed(state.subscribed === true);
       setAppHasLifetime(!!state.hasLifetime);
     });
 

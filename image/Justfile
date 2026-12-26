@@ -140,7 +140,9 @@ build target=default:
     kas-container build "kas/{{target}}.yml"
   fi
   # macOS: lift deploy artifacts out of the build volume onto the Mac disk.
-  [ "$(uname)" = "Darwin" ] && just pull-deploy || true
+  if [ "$(uname)" = "Darwin" ]; then
+    just pull-deploy
+  fi
 
 
 # Rebuild only nocturned through Yocto/kas, using the same local-source mounts
@@ -367,8 +369,9 @@ console subcmd="status":
   scripts/nocturne-console.sh {{subcmd}}
 
 # Send a single command via the uart console agent.
+[positional-arguments]
 cmd *args:
-  scripts/nocturne-cmd.sh {{args}}
+  scripts/nocturne-cmd.sh "$@"
 
 # Hold the FT232 RTS line deasserted (reset released) for the lifetime of this command. Foreground.
 reset-hold:
@@ -402,10 +405,6 @@ push-webapp local name="":
 cdp port="9223":
   scripts/nocturne-cdp {{port}}
 
-# Delta-OTA from a booted device.
-ota *args:
-  scripts/nocturne-ota {{args}}
-
 # --- Lint ---
 
 # Run pre-commit hooks (shellcheck, shfmt, yamllint) across the tree.
@@ -415,6 +414,7 @@ lint:
 # Run host-side image helper tests.
 test:
   tests/nocturne-build-id.test.sh
+  tests/nocturne-device-helpers.test.sh
   tests/nocturne-floor-sync.test.sh
   tests/nocturne-factory-reset.test.sh
   tests/nocturne-install.test.sh

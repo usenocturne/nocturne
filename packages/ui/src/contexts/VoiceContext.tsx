@@ -326,7 +326,7 @@ export function VoiceProvider({
   children,
   suppressed = false,
 }: ChildrenProps & { suppressed?: boolean }) {
-  const { settings } = useSettings();
+  const { settings, isMicLocked } = useSettings();
   const [state, dispatch] = useReducer(voiceReducer, getInitialState());
   const stateRef = useRef(state);
   const captureTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -485,11 +485,13 @@ export function VoiceProvider({
           : {};
 
       if (topic === "voice.wakeword") {
-        if (settings.micMuted || suppressed) return;
+        if (isMicLocked || settings.micMuted || suppressed) return;
         rejectCurrentSession();
         micSmoothedRef.current = 0;
         streamCompleteAtRef.current = null;
         pendingSessionRejectionRef.current = false;
+        clearAiTimeout();
+        clearCloseTimeout();
         clearSpeakingTimeout();
         dispatch({ type: "WAKEWORD_DETECTED" });
         startCaptureTimeout();
@@ -603,7 +605,7 @@ export function VoiceProvider({
     });
 
     return cleanup;
-  }, [settings.micMuted, suppressed]);
+  }, [isMicLocked, settings.micMuted, suppressed]);
 
   useEffect(() => {
     if (suppressed && stateRef.current.isOpen) {
@@ -684,6 +686,7 @@ export function VoiceProvider({
       },
       retry: () => {
         rejectCurrentSession();
+        pendingSessionRejectionRef.current = false;
         clearCaptureTimeout();
         clearAiTimeout();
         clearSpeakingTimeout();

@@ -66,6 +66,20 @@ impl AppProtocolHandlerEnum {
     }
 }
 
+pub fn artist_without_badges(mut artist: &str) -> &str {
+    loop {
+        match artist
+            .strip_prefix("Video Available • ")
+            .or_else(|| artist.strip_prefix("Lossless • "))
+            .or_else(|| artist.strip_suffix(" • Video Available"))
+            .or_else(|| artist.strip_suffix(" • Lossless"))
+        {
+            Some(rest) if !rest.is_empty() => artist = rest,
+            _ => return artist,
+        }
+    }
+}
+
 pub struct AppCommunicationManager {
     sessions: HashMap<u8, AppSession>,
     handlers: HashMap<String, AppProtocolHandlerEnum>,
@@ -145,6 +159,17 @@ impl AppCommunicationManager {
         Ok(())
     }
 
+    pub async fn close_session(&mut self, session_id: u8) {
+        let Some(session) = self.sessions.remove(&session_id) else {
+            return;
+        };
+        if let Some(AppProtocolHandlerEnum::MsgPack(handler)) =
+            self.handlers.get_mut(&session.protocol)
+        {
+            handler.clear_session(session_id).await;
+        }
+    }
+
     pub async fn handle_incoming_data(&mut self, session_id: u8, data: Bytes) -> Result<()> {
         let session = self.sessions.get(&session_id);
         if session.is_none() {
@@ -194,5 +219,75 @@ impl AppCommunicationManager {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hardware::ImageCache;
+    use crate::http::WebSocketServer;
+    use std::sync::atomic::Ordering;
+    use tokio::sync::Mutex;
+
+    #[tokio::test]
+    async fn closing_current_ea_session_retires_readiness_without_closing_bluetooth() {
+        let (app_tx, _app_rx) = mpsc::unbounded_channel();
+        let (voice_tx, _voice_rx) = mpsc::unbounded_channel();
+        let server = Arc::new(WebSocketServer::new(
+            app_tx,
+            voice_tx,
+            0,
+            Arc::new(Mutex::new(ImageCache::with_dir(std::env::temp_dir()))),
+        ));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut manager = AppCommunicationManager::new(tx);
+        let mut handler = MsgPackProtocolHandler::new(Some(Arc::clone(&server)));
+        handler.set_connection_route("iap2:test".into());
+        let protocol = handler.protocol_name().to_owned();
+        let ready = handler.app_ready_flag();
+        let installed = handler.spotify_installed_flag();
+        manager.register_handler(AppProtocolHandlerEnum::MsgPack(Box::new(handler)));
+        let event = rmp_serde::to_vec_named(&msgpack::MsgPackMessage::Event {
+            topic: "app.ready".into(),
+            data: serde_json::json!({
+                "platform": "ios", "subscribed": true, "spotify_installed": true
+            }),
+        })
+        .unwrap();
+
+        for id in [7, 8] {
+            manager.create_session(id, protocol.clone()).unwrap();
+            for chunk in MsgPackProtocolHandler::create_chunks(&event).unwrap() {
+                manager.handle_incoming_data(id, chunk).await.unwrap();
+            }
+            assert!(server.has_voice_session().await);
+            assert!(ready.load(Ordering::Acquire));
+            assert!(installed.load(Ordering::Relaxed));
+        }
+        manager.close_session(7).await;
+        assert!(server.has_voice_session().await);
+        assert!(ready.load(Ordering::Acquire));
+        manager.close_session(8).await;
+        assert!(!server.has_voice_session().await);
+        assert!(!ready.load(Ordering::Acquire));
+        assert!(!installed.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn closing_ea_session_releases_forwarder() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut manager = AppCommunicationManager::new(tx);
+        let handler = MsgPackProtocolHandler::new(None);
+        let protocol = handler.protocol_name().to_owned();
+        manager.register_handler(AppProtocolHandlerEnum::MsgPack(Box::new(handler)));
+        manager.create_session(7, protocol).unwrap();
+        manager.handle_incoming_data(7, Bytes::new()).await.unwrap();
+        manager.close_session(7).await;
+        drop(manager.to_iap2_tx);
+        let forwarded = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .expect("forwarder retained the closed session");
+        assert!(forwarded.is_none());
     }
 }

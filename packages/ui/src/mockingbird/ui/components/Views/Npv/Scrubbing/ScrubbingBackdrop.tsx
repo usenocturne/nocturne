@@ -22,6 +22,8 @@ const ScrubbingBackdrop = ({
 }) => {
   const { npvStore } = useCarThingStore();
   const uiState = npvStore.scrubbingUiState;
+  const showOtherMedia = npvStore.controlButtonsUiState.showOtherMediaControls;
+  const trackUri = npvStore.playingInfoUiState.currentItem.uri;
   const [scrubbingProgress, setScrubbingProgress] = useState<number | null>(
     null,
   );
@@ -38,7 +40,10 @@ const ScrubbingBackdrop = ({
   }, [onSeek]);
 
   const commitScrub = useCallback(() => {
-    if (!hasPendingSeekRef.current) return;
+    const isCurrentTrack = () =>
+      !npvStore.controlButtonsUiState.showOtherMediaControls &&
+      npvStore.playingInfoUiState.currentItem.uri === trackUri;
+    if (!hasPendingSeekRef.current || !isCurrentTrack()) return;
 
     hasPendingSeekRef.current = false;
     if (timeoutRef.current) {
@@ -58,7 +63,11 @@ const ScrubbingBackdrop = ({
 
     const seekMs = Math.floor(progress * duration);
     const clearCommittedProgress = () => {
-      if (scrubbingProgressRef.current === progress) {
+      if (
+        isCurrentTrack() &&
+        !hasPendingSeekRef.current &&
+        scrubbingProgressRef.current === progress
+      ) {
         scrubbingProgressRef.current = null;
         setScrubbingProgress((current) =>
           current === progress ? null : current,
@@ -76,9 +85,9 @@ const ScrubbingBackdrop = ({
 
     const commit = () =>
       Promise.resolve()
-        .then(() => seek(seekMs))
+        .then(() => (isCurrentTrack() ? seek(seekMs) : false))
         .then((succeeded) => {
-          if (succeeded !== false) {
+          if (succeeded !== false && isCurrentTrack()) {
             playbackProgress.updateProgress(seekMs);
           }
           return undefined;
@@ -90,7 +99,7 @@ const ScrubbingBackdrop = ({
       .catch((error) => {
         console.error("Error committing scrub position:", error);
       });
-  }, [playbackProgress?.duration, uiState]);
+  }, [playbackProgress?.duration, uiState, npvStore, trackUri]);
 
   const cancelScrub = useCallback(() => {
     if (timeoutRef.current) {
@@ -160,26 +169,25 @@ const ScrubbingBackdrop = ({
   }, [commitScrub]);
 
   useEffect(() => {
+    cancelScrub();
+    return () => {
+      if (timeoutRef.current) clearTimeout(timeoutRef.current);
+      uiState.stopScrubbing();
+    };
+  }, [uiState, cancelScrub, trackUri, showOtherMedia]);
+
+  useEffect(() => {
     if (uiState.isScrubbing) {
       setShouldRender(true);
-      setTimeout(() => setIsVisible(true), 10);
-    } else {
-      setIsVisible(false);
-
-      if (timeoutRef.current) {
-        clearTimeout(timeoutRef.current);
-        timeoutRef.current = null;
-      }
-
-      setTimeout(() => setShouldRender(false), 300);
+      const enter = setTimeout(() => setIsVisible(true), 10);
+      return () => clearTimeout(enter);
     }
 
-    return () => {
-      if (timeoutRef.current) {
-        clearTimeout(timeoutRef.current);
-      }
-    };
-  }, [uiState.isScrubbing, uiState]);
+    setIsVisible(false);
+    if (hasPendingSeekRef.current) cancelScrub();
+    const exit = setTimeout(() => setShouldRender(false), 300);
+    return () => clearTimeout(exit);
+  }, [uiState.isScrubbing, cancelScrub]);
 
   useEffect(() => {
     if (!uiState.isScrubbing) return;
@@ -246,13 +254,14 @@ const ScrubbingBackdrop = ({
   ]);
 
   useEffect(() => {
+    if (showOtherMedia) return;
     window.scrubbingHardwareDialHandler = handleHardwareDial;
     return () => {
       if (window.scrubbingHardwareDialHandler === handleHardwareDial) {
         window.scrubbingHardwareDialHandler = undefined;
       }
     };
-  }, [handleHardwareDial]);
+  }, [handleHardwareDial, showOtherMedia]);
 
   useEffect(() => {
     if (typeof window !== "undefined" && uiState.isScrubbing) {

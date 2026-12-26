@@ -3,6 +3,7 @@ import type {
   ContentType,
   SpotifyArtist,
   SpotifyImage as Artwork,
+  SpotifyPaging,
   SpotifyPlaylist,
   SpotifyShow,
   SpotifyTrack,
@@ -10,6 +11,7 @@ import type {
   StateSetter,
   UpdateGradientColors,
 } from "../../types";
+import type { SpotifyTrackEntry } from "../../hooks/spotifyResponses";
 import type { QueueSwipeAxis } from "./queueSwipe";
 import { getErrorMessage } from "../../utils/helpers";
 import {
@@ -19,10 +21,15 @@ import {
   useLayoutEffect,
   useRef,
   useCallback,
+  useContext,
   useMemo,
 } from "react";
 import { useNavigate } from "react-router-dom";
-import { useSpotifyPlayerControls } from "../../hooks/useSpotifyPlayerControls";
+import {
+  DeviceSwitcherContext,
+  isMissingPlaybackDevice,
+  useSpotifyPlayerControls,
+} from "../../hooks/useSpotifyPlayerControls";
 import { useSpotifyWebSocket } from "../../hooks/useSpotifyWebSocket";
 import { useNavigation } from "../../hooks/useNavigation";
 import {
@@ -62,6 +69,7 @@ interface ContentMetadata {
   description?: string;
 }
 interface ContentTrack extends SpotifyTrack {
+  playlistPosition?: number;
   release_date?: string;
   show?: SpotifyShow;
 }
@@ -523,6 +531,7 @@ const ContentView = ({
     (track: ContentTrack, index: number) => Promise<void>
   >(async () => {});
   const navigate = useNavigate();
+  const { openDeviceSwitcher } = useContext(DeviceSwitcherContext);
 
   const { playTrack, error: playbackError } =
     useSpotifyPlayerControls(currentPlayback);
@@ -535,6 +544,7 @@ const ContentView = ({
     getArtist,
     getArtistTopTracks,
     getUserTracks,
+    playTrack: playTrackByUri,
     playTrackAtPosition,
     getPlayerState,
     toggleShuffle,
@@ -555,6 +565,7 @@ const ContentView = ({
   }>({ scrollTop: 0, frameId: null });
 
   const tracksLengthRef = useRef(0);
+  const nextTrackOffsetRef = useRef(0);
   const isFetchingRef = useRef(false);
   const supportsLoadMore = LOAD_MORE_CONTENT_TYPES.has(contentType);
 
@@ -629,7 +640,7 @@ const ContentView = ({
       if (index >= 0 && index < tracks.length) {
         const track = tracks[index];
         if (track) {
-          handleTrackPlay(track, index);
+          void handleTrackPlayRef.current(track, index);
         }
       }
     },
@@ -928,6 +939,34 @@ const ContentView = ({
     [],
   );
 
+  const readTrackPage = useCallback(
+    (
+      page: SpotifyPaging<SpotifyTrackEntry>,
+      requestedOffset: number,
+      fallbackTotal = 0,
+    ): ContentTrack[] => {
+      const items = Array.isArray(page.items) ? page.items : [];
+      const offset = page.offset ?? requestedOffset;
+      const total = page.total ?? fallbackTotal;
+      const span = page.limit || items.length;
+      const nextOffset = offset + span;
+      const hasMore =
+        nextOffset > requestedOffset &&
+        (Boolean(page.next) || nextOffset < total);
+      nextTrackOffsetRef.current = nextOffset;
+      setHasMoreTracks(hasMore);
+      setNextUrl(hasMore ? page.next || "has-more" : null);
+
+      const compacted = items.length < Math.min(span, total - offset);
+      return items.flatMap((item, index) => {
+        if (!item?.track) return [];
+        if (contentType !== "playlist" || compacted) return [item.track];
+        return [{ ...item.track, playlistPosition: offset + index }];
+      });
+    },
+    [contentType],
+  );
+
   const loadMoreTracks = useCallback(async () => {
     if (
       !nextUrl ||
@@ -943,37 +982,21 @@ const ContentView = ({
 
       if (contentType === "liked-songs") {
         try {
-          const offset = tracksLengthRef.current;
+          const offset = nextTrackOffsetRef.current;
           const data = await getUserTracks({
             offset,
             limit: 20,
           });
 
-          const rawItems = data.items || [];
-          const newTracks = rawItems
-            .map((item) => item.track)
-            .filter((track) => track != null);
-
-          if (rawItems.length === 0) {
-            setNextUrl(null);
-            setHasMoreTracks(false);
-            return;
-          }
-
-          const newOffset = (data.offset || offset) + rawItems.length;
-          const totalTracks = data.total || 0;
-          const hasMore = totalTracks > 0 && newOffset < totalTracks;
-
+          const newTracks = readTrackPage(data, offset);
           setTracks((prevTracks) => [...prevTracks, ...newTracks]);
-          setNextUrl(hasMore ? "has-more" : null);
-          setHasMoreTracks(Boolean(hasMore));
         } catch (error) {
           console.error("WebSocket load more liked songs failed:", error);
           throw error;
         }
       } else if (contentType === "playlist" || contentType === "mix") {
         try {
-          const offset = tracksLengthRef.current;
+          const offset = nextTrackOffsetRef.current;
           let playlistId = contentId;
 
           if (contentType === "mix") {
@@ -989,25 +1012,8 @@ const ContentView = ({
             fields: "offset,items(track(name,id,uri,artists(name,id)))",
           });
 
-          const rawItems = Array.isArray(data.items) ? data.items : [];
-
-          if (rawItems.length === 0) {
-            setNextUrl(null);
-            setHasMoreTracks(false);
-            return;
-          }
-
-          const newTracks = rawItems
-            .map((item) => item.track)
-            .filter((track) => track != null);
-          const newOffset = (data.offset || offset) + rawItems.length;
-          const totalTracks = content?.tracks?.total || 0;
-          const hasMore =
-            data.next || (totalTracks > 0 && newOffset < totalTracks);
-
+          const newTracks = readTrackPage(data, offset, content?.tracks?.total);
           setTracks((prevTracks) => [...prevTracks, ...newTracks]);
-          setNextUrl(hasMore ? data.next || "has-more" : null);
-          setHasMoreTracks(Boolean(hasMore));
         } catch (error) {
           console.error("WebSocket load more tracks failed:", error);
           throw error;
@@ -1105,6 +1111,7 @@ const ContentView = ({
     getUserTracks,
     getAlbumTracks,
     radioMixes,
+    readTrackPage,
   ]);
 
   useEffect(() => {
@@ -1155,7 +1162,8 @@ const ContentView = ({
       !hasMoreTracks ||
       isLoadingMore ||
       isLazyLoading ||
-      tracks.length === 0
+      (tracks.length === 0 &&
+        (contentType === "album" || contentType === "show"))
     ) {
       return;
     }
@@ -1187,6 +1195,7 @@ const ContentView = ({
     hasMoreTracks,
     isLoadingMore,
     isLazyLoading,
+    contentType,
     tracks.length,
     supportsLoadMore,
     loadMoreTracks,
@@ -1264,6 +1273,7 @@ const ContentView = ({
       try {
         isFetchingRef.current = true;
         setIsLoading(true);
+        setError(null);
         setIsLazyLoading(false);
         setNextUrl(null);
         setHasMoreTracks(false);
@@ -1316,19 +1326,11 @@ const ContentView = ({
               ]);
 
               contentData = playlistInfo;
-              tracksData = Array.isArray(tracksResponse.items)
-                ? tracksResponse.items
-                    .map((item) => item.track)
-                    .filter((track) => track != null)
-                : [];
-
-              const currentOffset = tracksResponse.offset || 0;
-              const currentItems = tracksResponse.items?.length || 0;
-              const totalTracks = playlistInfo.tracks?.total || 0;
-              const hasMore = currentOffset + currentItems < totalTracks;
-
-              setNextUrl(hasMore ? tracksResponse.next || "has-more" : null);
-              setHasMoreTracks(Boolean(hasMore));
+              tracksData = readTrackPage(
+                tracksResponse,
+                0,
+                playlistInfo.tracks?.total,
+              );
             } catch (error) {
               console.error("WebSocket playlist fetch failed:", error);
               throw new Error(
@@ -1375,20 +1377,10 @@ const ContentView = ({
                 tracks: { total: tracksResponse.total || 0 },
               };
               tracksData = Array.isArray(tracksResponse.items)
-                ? tracksResponse.items
-                    .map((item) => item.track)
-                    .filter((track) => track != null)
+                ? readTrackPage(tracksResponse, 0)
                 : Array.isArray(tracksResponse.tracks)
                   ? tracksResponse.tracks
                   : [];
-
-              const currentOffset = tracksResponse.offset || 0;
-              const currentItems = tracksResponse.items?.length || 0;
-              const totalTracks = tracksResponse.total || 0;
-              const hasMore = currentOffset + currentItems < totalTracks;
-
-              setHasMoreTracks(Boolean(hasMore));
-              setNextUrl(hasMore ? "has-more" : null);
             } catch (error) {
               console.error("WebSocket liked songs fetch failed:", error);
               throw new Error(
@@ -1454,7 +1446,7 @@ const ContentView = ({
         autoLoadTimerRef.current = null;
       }
     };
-  }, [contentId, contentType, isSpotifyReady]);
+  }, [contentId, contentType, isSpotifyReady, readTrackPage]);
 
   useEffect(() => {
     if (contentType !== "mix") return;
@@ -1464,6 +1456,7 @@ const ContentView = ({
 
       try {
         setIsLoading(true);
+        setError(null);
         setIsLazyLoading(false);
         setNextUrl(null);
         setHasMoreTracks(false);
@@ -1517,24 +1510,14 @@ const ContentView = ({
                 }),
               ]);
 
-              const tracksData = Array.isArray(tracksResponse.items)
-                ? tracksResponse.items
-                    .map((item) => item.track)
-                    .filter((track) => track != null)
-                : [];
-              const currentOffset = tracksResponse.offset || 0;
-              const currentItems = tracksResponse.items?.length || 0;
               const totalTracks = playlistInfo.tracks?.total || 0;
-              const hasMore = currentOffset + currentItems < totalTracks;
 
               setContent({
                 ...contentData,
                 images: playlistInfo.images || contentData.images,
                 tracks: { total: totalTracks },
               });
-              setTracks(tracksData);
-              setNextUrl(hasMore ? tracksResponse.next || "has-more" : null);
-              setHasMoreTracks(Boolean(hasMore));
+              setTracks(readTrackPage(tracksResponse, 0, totalTracks));
             } catch (error) {
               console.error("Failed to fetch mix tracks:", error);
               setContent(contentData);
@@ -1603,6 +1586,7 @@ const ContentView = ({
     getPlaylist,
     getPlaylistTracks,
     sendSpotifyCommand,
+    readTrackPage,
   ]);
 
   const handleTrackPlay = async (track: ContentTrack, index: number) => {
@@ -1633,9 +1617,11 @@ const ContentView = ({
       );
     }
 
+    let disabledShuffle = false;
     if (originalPlayerState?.shuffle_state) {
       try {
         await toggleShuffle(false);
+        disabledShuffle = true;
       } catch (error) {
         console.warn("Could not disable shuffle before playing:", error);
       }
@@ -1644,7 +1630,15 @@ const ContentView = ({
     try {
       if (contentType === "playlist") {
         contextUri = `spotify:playlist:${contentId}`;
-        success = await playTrackAtPosition(contextUri, index);
+        if (track.playlistPosition === undefined) {
+          await playTrackByUri(track.uri, contextUri);
+          success = true;
+        } else {
+          success = await playTrackAtPosition(
+            contextUri,
+            track.playlistPosition,
+          );
+        }
       } else if (contentType === "album") {
         contextUri = `spotify:album:${contentId}`;
         success = await playTrack(track.uri, contextUri);
@@ -1684,10 +1678,18 @@ const ContentView = ({
           uris = uris.slice(startIndex).concat(uris.slice(0, startIndex));
           success = await playTrack(track.uri, null, uris);
         }
-        localStorage.setItem("playingLikedSongs", "true");
       }
     } catch (error) {
-      console.error("Failed to play track:", error);
+      const message = getErrorMessage(error);
+      if (contentType === "playlist" && isMissingPlaybackDevice(message)) {
+        openDeviceSwitcher({
+          trackUriToPlay: track.uri,
+          contextUriToPlay: contextUri,
+          playlistPosition: track.playlistPosition,
+        });
+      } else {
+        console.error("Failed to play track:", error);
+      }
       success = false;
     }
 
@@ -1721,6 +1723,12 @@ const ContentView = ({
 
       if (onNavigateToNowPlaying) {
         onNavigateToNowPlaying();
+      }
+    } else if (disabledShuffle) {
+      try {
+        await toggleShuffle(true);
+      } catch (error) {
+        console.warn("Could not restore shuffle after playback failed:", error);
       }
     }
   };

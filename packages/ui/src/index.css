@@ -486,16 +486,11 @@ section {
   transform: translateY(6rem);
 }
 
-.transition-transform {
-  transition-property: transform;
-  transition-timing-function: ease-linear;
+.transition-transform:where(:not([class*="duration-"])) {
   transition-duration: 0ms;
-  will-change: transform;
 }
 
-.transition-all {
-  transition-property: all;
-  transition-timing-function: cubic-bezier(0.4, 0, 0.2, 1);
+.transition-all:where(:not([class*="duration-"])) {
   transition-duration: 200ms;
 }
 

@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import { useNocturned } from "../../../hooks/useNocturned";
+import { subscribePhonePresentation } from "../../../hooks/useSubscription";
 import { useNotifications } from "../../../contexts/NotificationContext";
 import { useSettings } from "../../../contexts/SettingsContext";
 import { useOTA } from "../../../contexts/OTAContext";
@@ -421,8 +422,8 @@ const NotificationBridge = () => {
   ]);
 
   useEffect(() => {
-    controllerRef.current?.setMirroredPresentationEnabled(
-      showNativeNotifications,
+    return subscribePhonePresentation(showNativeNotifications, (enabled) =>
+      controllerRef.current?.setMirroredPresentationEnabled(enabled),
     );
   }, [showNativeNotifications]);
 

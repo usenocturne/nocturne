@@ -216,22 +216,20 @@ fn normalize_entitlement_update_event(data: serde_json::Value) -> serde_json::Va
 }
 
 fn normalize_notification_show_event(data: serde_json::Value) -> serde_json::Value {
-    let event = serde_json::from_value::<NotificationShowEvent>(data.clone()).unwrap_or(
-        NotificationShowEvent {
-            id: string_field(&data, "id", "id"),
-            title: string_field(&data, "title", "title").unwrap_or_default(),
-            body: string_field(&data, "body", "body"),
-            subtitle: string_field(&data, "subtitle", "subtitle"),
-            category: string_field(&data, "category", "category"),
-            days_until_expiry: i64_field(&data, "days_until_expiry", "daysUntilExpiry"),
-            timestamp: u64_field(&data, "timestamp", "timestamp"),
-            app_bundle_id: string_field(&data, "app_bundle_id", "appBundleId"),
-            app_name: string_field(&data, "app_name", "appName"),
-            silent: bool_field(&data, "silent", "silent"),
-            important: bool_field(&data, "important", "important"),
-            pre_existing: bool_field(&data, "pre_existing", "preExisting"),
-        },
-    );
+    let event = NotificationShowEvent {
+        id: string_field(&data, "id", "id"),
+        title: string_field(&data, "title", "title").unwrap_or_default(),
+        body: string_field(&data, "body", "body"),
+        subtitle: string_field(&data, "subtitle", "subtitle"),
+        category: string_field(&data, "category", "category"),
+        days_until_expiry: i64_field(&data, "days_until_expiry", "daysUntilExpiry"),
+        timestamp: u64_field(&data, "timestamp", "timestamp"),
+        app_bundle_id: string_field(&data, "app_bundle_id", "appBundleId"),
+        app_name: string_field(&data, "app_name", "appName"),
+        silent: bool_field(&data, "silent", "silent"),
+        important: bool_field(&data, "important", "important"),
+        pre_existing: bool_field(&data, "pre_existing", "preExisting"),
+    };
     bt_only_payload(event)
 }
 
@@ -1210,6 +1208,24 @@ impl MsgPackProtocolHandler {
         });
     }
 
+    pub async fn clear_session(&mut self, session_id: u8) {
+        self.inbound_buffers.remove(&session_id);
+        let closed = self
+            .session_route
+            .lock()
+            .await
+            .take_if(|route| route.session_id == session_id);
+        if closed.is_none() {
+            return;
+        }
+        self.pending_image_requests.clear();
+        self.spotify_installed.store(false, Ordering::Relaxed);
+        self.app_ready_received.store(false, Ordering::Release);
+        if let (Some(server), Some(route)) = (&self.websocket_server, &self.connection_route) {
+            server.clear_app_ready_for_route(route).await;
+        }
+    }
+
     pub fn set_hid_tx(&mut self, sender: tokio::sync::mpsc::UnboundedSender<iap2_rs::HidCommand>) {
         self.hid_tx = Some(sender);
     }
@@ -1277,7 +1293,6 @@ impl MsgPackProtocolHandler {
                 let req: OtaBegin = serde_json::from_value(params.clone()).map_err(|err| {
                     crate::error::NocturnedError::Config(format!("invalid OtaBegin payload: {err}"))
                 })?;
-                abort_ota_pull_task(&self.ota_pull_task, &self.pending_calls, "ota.begin").await;
                 let (ack, rx) = oneshot::channel();
                 cmd_tx
                     .send(crate::ota::Command::Begin {
@@ -1294,6 +1309,10 @@ impl MsgPackProtocolHandler {
                 let result = rx.await.map_err(|err| {
                     crate::error::NocturnedError::Config(format!("ota begin reply dropped: {err}"))
                 })?;
+                if result.is_ok() {
+                    abort_ota_pull_task(&self.ota_pull_task, &self.pending_calls, "ota.begin")
+                        .await;
+                }
                 return Ok(Some(match result {
                     Ok(ack) => MsgPackMessage::Result {
                         id: id.to_string(),
@@ -1392,15 +1411,16 @@ impl MsgPackProtocolHandler {
                     })?;
             }
             "ota.abandon" | "system.ota.abandon" => {
-                abort_ota_pull_task(&self.ota_pull_task, &self.pending_calls, "ota.abandon").await;
                 let abandon: OtaAbandon =
                     serde_json::from_value(params.clone()).map_err(|err| {
                         crate::error::NocturnedError::Config(format!(
                             "invalid OtaAbandon payload: {err}"
                         ))
                     })?;
+                let (ack, rx) = oneshot::channel();
                 cmd_tx
                     .send(crate::ota::Command::Abandon {
+                        ack,
                         update_id: abandon.update_id,
                         source: self.ota_source(),
                     })
@@ -1410,6 +1430,14 @@ impl MsgPackProtocolHandler {
                             "ota actor mailbox closed: {err}"
                         ))
                     })?;
+                if rx.await.map_err(|err| {
+                    crate::error::NocturnedError::Config(format!(
+                        "ota abandon reply dropped: {err}"
+                    ))
+                })? {
+                    abort_ota_pull_task(&self.ota_pull_task, &self.pending_calls, "ota.abandon")
+                        .await;
+                }
             }
             "ota.download_progress" | "system.ota.download_progress" => {
                 let progress: OtaDownloadProgress = serde_json::from_value(params.clone())
@@ -1498,7 +1526,6 @@ impl MsgPackProtocolHandler {
                 *slot = Some(task);
             }
             "ota.cancel" | "system.ota.cancel" => {
-                abort_ota_pull_task(&self.ota_pull_task, &self.pending_calls, "ota.cancel").await;
                 let (ack, rx) = oneshot::channel();
                 cmd_tx
                     .send(crate::ota::Command::Cancel {
@@ -1519,6 +1546,7 @@ impl MsgPackProtocolHandler {
                         error,
                     }));
                 }
+                abort_ota_pull_task(&self.ota_pull_task, &self.pending_calls, "ota.cancel").await;
             }
             _ => return Ok(None),
         }
@@ -2186,6 +2214,7 @@ impl MsgPackProtocolHandler {
             }
             MsgPackMessage::Error { id, error } => {
                 warn!("Received msgpack error: {} -> {}", id, error);
+                self.pending_methods.remove(&id);
 
                 {
                     let mut pending_calls = self.pending_calls.lock().await;
@@ -2341,13 +2370,7 @@ impl MsgPackProtocolHandler {
                     if let Some(attrs) = d.get_mut("media_item_attributes") {
                         if let Some(artist) = attrs.get("MediaItemArtist").and_then(|v| v.as_str())
                         {
-                            let cleaned = artist
-                                .replace(" • Video Available", "")
-                                .replace("Video Available • ", "")
-                                .replace("Video Available", "")
-                                .replace(" • Lossless", "")
-                                .replace("Lossless • ", "")
-                                .replace("Lossless", "");
+                            let cleaned = crate::app::artist_without_badges(artist);
                             attrs["MediaItemArtist"] = serde_json::json!(cleaned);
                         }
                     }
@@ -2391,10 +2414,14 @@ impl MsgPackProtocolHandler {
         for complete_data in completed {
             let response = match self
                 .dispatch_complete_message(&message.id, complete_data)
-                .await?
+                .await
             {
-                Some(r) => r,
-                None => continue,
+                Ok(Some(response)) => response,
+                Ok(None) => continue,
+                Err(error) => {
+                    warn!(%error, "Failed to dispatch companion message");
+                    continue;
+                }
             };
 
             if response_to_return.is_none() {
@@ -2475,7 +2502,21 @@ impl MsgPackProtocolHandler {
             }
         };
 
-        if let Some(response_msg) = self.handle_msgpack_message(rpc_msg).await? {
+        let call_id = match &rpc_msg {
+            MsgPackMessage::Call { id, .. } => Some(id.clone()),
+            _ => None,
+        };
+        let response = match self.handle_msgpack_message(rpc_msg).await {
+            Ok(response) => response,
+            Err(error) => {
+                let Some(id) = call_id else { return Err(error) };
+                Some(MsgPackMessage::Error {
+                    id,
+                    error: error.to_string(),
+                })
+            }
+        };
+        if let Some(response_msg) = response {
             let response_data = rmp_serde::to_vec_named(&response_msg).map_err(|e| {
                 crate::error::NocturnedError::Config(format!(
                     "MessagePack serialization error: {}",
@@ -2645,6 +2686,128 @@ mod tests {
             ChunkEnvelopeParse::NeedMore => panic!("test call should fit in one chunk"),
             ChunkEnvelopeParse::Invalid => panic!("test call should be a valid chunk envelope"),
         }
+    }
+
+    #[test]
+    fn notification_with_title_preserves_camel_case_expiry() {
+        let event = super::normalize_notification_show_event(serde_json::json!({
+            "title": "Trial", "daysUntilExpiry": 3, "appName": "Nocturne"
+        }));
+        assert_eq!(event["days_until_expiry"], 3);
+        assert_eq!(event["app_name"], "Nocturne");
+    }
+
+    #[tokio::test]
+    async fn errors_release_tracked_methods() {
+        let mut handler = MsgPackProtocolHandler::new(None);
+        handler.mark_method_for_message("request".into(), "device.time.get".into());
+        handler
+            .handle_msgpack_message(MsgPackMessage::Error {
+                id: "request".into(),
+                error: "unavailable".into(),
+            })
+            .await
+            .unwrap();
+        assert!(handler.pending_methods.is_empty());
+    }
+
+    #[tokio::test]
+    async fn coalesced_calls_survive_invalid_ota_request() {
+        let (session_tx, mut session_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, _cmd_rx) = mpsc::channel(1);
+        let mut handler = MsgPackProtocolHandler::new(None);
+        handler.set_session_info(session_tx, 7).await;
+        handler.set_ota_cmd_tx(cmd_tx);
+        let mut data = BytesMut::new();
+        for (id, method) in [
+            ("first", "device.volume.update"),
+            ("bad", "ota.begin"),
+            ("last", "device.volume.update"),
+        ] {
+            let request = MsgPackMessage::Call {
+                id: id.into(),
+                method: method.into(),
+                params: serde_json::json!({}),
+            };
+            let payload = rmp_serde::to_vec_named(&request).unwrap();
+            for chunk in MsgPackProtocolHandler::create_chunks(&payload).unwrap() {
+                data.extend_from_slice(&chunk);
+            }
+        }
+        let mut message = handler.create_response("batch".into(), data.freeze());
+        message.session_id = 7;
+        let first = handler.handle_message(message).await.unwrap().unwrap();
+        assert!(
+            matches!(decode_single_chunk_call(&first), MsgPackMessage::Result { id, .. } if id == "first")
+        );
+        let bad = session_rx.try_recv().unwrap();
+        assert!(
+            matches!(decode_single_chunk_call(&bad), MsgPackMessage::Error { id, error } if id == "bad" && error.contains("OtaBegin"))
+        );
+        let last = session_rx.try_recv().unwrap();
+        assert!(
+            matches!(decode_single_chunk_call(&last), MsgPackMessage::Result { id, .. } if id == "last")
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_begin_preserves_pull_task() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut handler = MsgPackProtocolHandler::new(None);
+        handler.set_ota_cmd_tx(tx);
+        *handler.ota_pull_task.lock().await = Some(tokio::spawn(std::future::pending()));
+        let params = serde_json::json!({
+            "kind": "image", "updateId": "other", "expectedSha256": "a".repeat(64), "expectedSize": 4
+        });
+        let (response, ()) = tokio::join!(
+            handler.try_route_ota_call("begin", "ota.begin", &params),
+            async {
+                let Some(crate::ota::Command::Begin { ack, .. }) = rx.recv().await else {
+                    panic!("expected begin")
+                };
+                ack.send(Err(libnocturne::gateway::OtaBeginRejected {
+                    reason: "busy".into(),
+                }))
+                .unwrap();
+            }
+        );
+        assert!(matches!(
+            response.unwrap(),
+            Some(MsgPackMessage::Error { .. })
+        ));
+        handler
+            .ota_pull_task
+            .lock()
+            .await
+            .take()
+            .expect("pull still active")
+            .abort();
+    }
+
+    #[tokio::test]
+    async fn stale_abandon_preserves_pull_task() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut handler = MsgPackProtocolHandler::new(None);
+        handler.set_ota_cmd_tx(tx);
+        *handler.ota_pull_task.lock().await = Some(tokio::spawn(std::future::pending()));
+        let params = serde_json::json!({"updateId":"other"});
+        let (response, ()) = tokio::join!(
+            handler.try_route_ota_call("abandon", "ota.abandon", &params),
+            async {
+                let Some(crate::ota::Command::Abandon { ack, .. }) = rx.recv().await else {
+                    panic!("expected abandon")
+                };
+                ack.send(false).unwrap();
+            }
+        );
+        response.unwrap();
+        handler
+            .ota_pull_task
+            .lock()
+            .await
+            .take()
+            .expect("pull still active")
+            .abort();
     }
 
     #[test]

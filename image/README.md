@@ -86,7 +86,6 @@ Reflashing a development device:
 just reboot-to-maskrom  # drop to 1b8e:c003
 just flash              # full image via flashthing-cli
 just flash-env          # env-only reflash, much faster
-just ota                # delta OTA push to a booted device
 ```
 
 ## Releasing
@@ -157,7 +156,6 @@ Available recipes:
     install-dev                             # Pull latest preview image from the public OTA manifest and flash it.
     install-prod                            # Pull latest stable image from the public OTA manifest and flash it.
     lint                                    # Run pre-commit hooks (shellcheck, shfmt, yamllint) across the tree.
-    ota *args                               # Delta-OTA from a booted device.
     package-bandaid binary dist output=...  # Package a daemon and UI dist together for an atomic bandaid OTA.
     package-bandaid-image payload version output=... # Build a flashthing-compatible bandaid.ext4.
     package-daemon binary output=...        # Package one AArch64 daemon binary for a daemon-only OTA.

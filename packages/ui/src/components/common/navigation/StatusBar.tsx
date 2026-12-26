@@ -11,22 +11,15 @@ import { useSettings } from "../../../contexts/SettingsContext";
 
 export default function StatusBar() {
   const [batteryPercentage, setBatteryPercentage] = useState(80);
-  const { lastConnectedDevice, connectedDevices, devices } = useBluetooth();
+  const { lastConnectedDevice, connectedDevices, activeSessionDevices } =
+    useBluetooth();
   const { currentTime, isFourDigits } = useCurrentTime();
   const { settings, isMicLocked } = useSettings();
   const effectiveMicMuted = !!isMicLocked || (settings?.micMuted ?? false);
 
-  const lastDeviceAddressLS =
-    typeof localStorage !== "undefined"
-      ? localStorage.getItem("lastConnectedBluetoothDevice")
-      : null;
-
   const isBluetoothConnected =
-    (Array.isArray(connectedDevices) &&
-      connectedDevices.some((d) => d?.connected)) ||
-    (Array.isArray(devices) && devices.some((d) => d?.connected)) ||
-    Boolean(lastConnectedDevice) ||
-    Boolean(lastDeviceAddressLS);
+    connectedDevices.some((device) => device.connected) ||
+    activeSessionDevices.some((device) => device.connected);
 
   useEffect(() => {
     let deviceAddress = null;

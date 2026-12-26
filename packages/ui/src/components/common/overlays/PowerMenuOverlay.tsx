@@ -209,6 +209,7 @@ function PowerMenuOverlay({
   const [isVisible, setIsVisible] = useState(false);
   const [brightnessToggled, setBrightnessToggled] = useState(false);
   const [brightnessValue, setBrightnessValue] = useState(DEFAULT_BRIGHTNESS);
+  const brightnessRequest = useRef(0);
   const { settings, updateSetting, isMicLocked } = useSettings();
   const effectiveMicMuted = !!isMicLocked || (settings?.micMuted ?? false);
 
@@ -217,8 +218,10 @@ function PowerMenuOverlay({
       setShouldRender(true);
       const t = setTimeout(() => setIsVisible(true), 10);
 
+      const request = ++brightnessRequest.current;
       sendNocturneWsRequest<BrightnessState>("device.brightness.get", {})
         .then((data) => {
+          if (request !== brightnessRequest.current) return;
           setBrightnessToggled(Boolean(data.auto));
           setBrightnessValue(normalizeBrightness(data.brightness));
         })
@@ -308,6 +311,7 @@ function PowerMenuOverlay({
           <button
             onClick={() => {
               const newToggleState = !brightnessToggled;
+              const request = ++brightnessRequest.current;
               setBrightnessToggled(newToggleState);
               onBrightnessToggle?.(newToggleState);
 
@@ -315,6 +319,7 @@ function PowerMenuOverlay({
                 enabled: newToggleState,
               })
                 .then((data) => {
+                  if (request !== brightnessRequest.current) return;
                   setBrightnessToggled(Boolean(data.auto));
                   setBrightnessValue(
                     typeof data.brightness === "number"
@@ -326,6 +331,7 @@ function PowerMenuOverlay({
                 })
                 .catch((error) => {
                   console.error("Failed to toggle auto brightness:", error);
+                  if (request !== brightnessRequest.current) return;
                   setBrightnessToggled(!newToggleState);
                 });
             }}
@@ -369,6 +375,7 @@ function PowerMenuOverlay({
               disabled={brightnessToggled}
               onChange={(sliderPos: number) => {
                 const newValue = sliderValueToBrightness(sliderPos);
+                const request = ++brightnessRequest.current;
                 setBrightnessValue(newValue);
                 sendNocturneWsRequest<BrightnessState>(
                   "device.brightness.set",
@@ -377,6 +384,7 @@ function PowerMenuOverlay({
                   },
                 )
                   .then((data) => {
+                    if (request !== brightnessRequest.current) return;
                     setBrightnessToggled(Boolean(data.auto));
                     setBrightnessValue(
                       typeof data.brightness === "number"

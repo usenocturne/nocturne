@@ -117,6 +117,9 @@ export class HardwareEvents {
     document.removeEventListener("keydown", this.keyDownEventHandler, true);
     document.removeEventListener("keyup", this.keyUpEventHandler, true);
     this.longPressHandler.clearAllTimeouts();
+    if (this.keysDown.has(EventCode.ENTER)) {
+      this.dispatch(HardwareEvent.DIAL_BUTTON_UP);
+    }
     this.keysDown.clear();
   }
 

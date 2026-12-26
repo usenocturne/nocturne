@@ -26,10 +26,19 @@ export interface PlaybackIntent {
   trackUriToPlay?: string | null;
   contextUriToPlay?: string | null;
   urisToPlay?: string[] | null;
+  playlistPosition?: number;
 }
+type OpenDeviceSwitcher = (intent?: PlaybackIntent | null) => void;
+
 export const DeviceSwitcherContext = React.createContext<{
-  openDeviceSwitcher: (playbackIntent?: PlaybackIntent | null) => void;
+  openDeviceSwitcher: OpenDeviceSwitcher;
 }>({ openDeviceSwitcher: () => {} });
+
+export const isMissingPlaybackDevice = (message: string) =>
+  message.includes("NO_ACTIVE_DEVICE") ||
+  message.includes("No active Spotify Connect device") ||
+  message.includes("No active device") ||
+  message.includes("No playback devices available");
 
 export const shouldUsePhoneHidControls = (
   currentPlayback: SpotifyPlayback | null | undefined,
@@ -93,6 +102,7 @@ export const getPlaybackLikeTarget = (
 
 export function useSpotifyPlayerControls(
   currentPlayback: SpotifyPlayback | null = null,
+  onDeviceNeeded?: OpenDeviceSwitcher,
 ) {
   const [volume, setVolumeState] = useState(50);
   const [isAdjustingVolume, setIsAdjustingVolume] = useState(false);
@@ -104,8 +114,10 @@ export function useSpotifyPlayerControls(
   const lastVolumeUpdateTimeRef = useRef(0);
   const lastManualVolumeChangeRef = useRef(0);
   const lastSentVolumeRef = useRef<number | null>(null);
+  const lastReportedVolumeRef = useRef<number | null>(null);
   const volumeRef = useRef(50);
-  const { openDeviceSwitcher } = useContext(DeviceSwitcherContext);
+  const switcher = useContext(DeviceSwitcherContext);
+  const openDeviceSwitcher = onDeviceNeeded ?? switcher.openDeviceSwitcher;
   const [phoneNetworkStatus, setPhoneNetworkStatus] = useState(
     getPhoneNetworkStatus(),
   );
@@ -127,6 +139,7 @@ export function useSpotifyPlayerControls(
     isLoading,
     error,
     playTrack: playTrackWS,
+    playTrackAtPosition,
     pausePlayback: pausePlaybackWS,
     skipToNext: skipToNextWS,
     skipToPrevious: skipToPreviousWS,
@@ -173,6 +186,8 @@ export function useSpotifyPlayerControls(
     const currentDeviceId = currentPlayback?.device?.id;
     if (currentDeviceId !== prevDeviceIdRef.current) {
       lastSentVolumeRef.current = null;
+      lastReportedVolumeRef.current = null;
+      volumeQueueRef.current.length = 0;
       prevDeviceIdRef.current = currentDeviceId ?? null;
     }
   }, [currentPlayback?.device?.id]);
@@ -183,27 +198,28 @@ export function useSpotifyPlayerControls(
         return;
       }
 
-      if (isAdjustingVolume || deviceVolume === undefined) {
+      if (deviceVolume === undefined || !Number.isFinite(deviceVolume)) {
+        return;
+      }
+
+      const muted = deviceVolume === 0 && lastReportedVolumeRef.current !== 0;
+      lastReportedVolumeRef.current = deviceVolume;
+      if (muted) {
+        volumeQueueRef.current.length = 0;
+        lastSentVolumeRef.current = null;
+      } else if (isAdjustingVolume) {
         return;
       }
 
       const expectedVolume = lastSentVolumeRef.current;
 
-      if (expectedVolume === null) {
-        volumeRef.current = deviceVolume;
-        setVolumeState(deviceVolume);
-        return;
-      }
-
-      if (deviceVolume === expectedVolume) {
-        volumeRef.current = deviceVolume;
-        setVolumeState(deviceVolume);
-        return;
-      }
-
       const timeSinceManualChange =
         Date.now() - lastManualVolumeChangeRef.current;
-      if (timeSinceManualChange > 10000) {
+      if (
+        expectedVolume === null ||
+        deviceVolume === expectedVolume ||
+        timeSinceManualChange > 10000
+      ) {
         volumeRef.current = deviceVolume;
         setVolumeState(deviceVolume);
       }
@@ -227,6 +243,7 @@ export function useSpotifyPlayerControls(
       contextUri: string | null = null,
       uris: string[] | null = null,
       deviceId: string | null = null,
+      playlistPosition?: number,
     ) => {
       const refreshGeneration = deferredRefresh.generation;
       const isResumePlaybackRequest =
@@ -239,7 +256,11 @@ export function useSpotifyPlayerControls(
       if (!isSpotifyReady) return false;
 
       try {
-        const result = await playTrackWS(trackUri, contextUri, uris, deviceId);
+        if (contextUri && playlistPosition !== undefined) {
+          await playTrackAtPosition(contextUri, playlistPosition, deviceId);
+        } else {
+          await playTrackWS(trackUri, contextUri, uris, deviceId);
+        }
         deferredRefresh.schedule(refreshGeneration);
         return true;
       } catch (err) {
@@ -264,21 +285,13 @@ export function useSpotifyPlayerControls(
           }
         }
 
-        if (
-          (errorMessage.includes("NO_ACTIVE_DEVICE") ||
-            errorMessage.includes("No playback devices available")) &&
-          !deviceId
-        ) {
-          if (openDeviceSwitcher) {
-            console.log(
-              "No active device, opening device switcher with playback intent.",
-            );
-            openDeviceSwitcher({
-              trackUriToPlay: trackUri,
-              contextUriToPlay: contextUri,
-              urisToPlay: uris,
-            });
-          }
+        if (isMissingPlaybackDevice(errorMessage) && !deviceId) {
+          openDeviceSwitcher({
+            trackUriToPlay: trackUri,
+            contextUriToPlay: contextUri,
+            urisToPlay: uris,
+            playlistPosition,
+          });
         }
         console.error("Error playing track:", errorMessage);
         return false;
@@ -287,6 +300,7 @@ export function useSpotifyPlayerControls(
     [
       isSpotifyReady,
       playTrackWS,
+      playTrackAtPosition,
       openDeviceSwitcher,
       deferredRefresh,
       isSmartphoneDevice,
@@ -455,10 +469,12 @@ export function useSpotifyPlayerControls(
 
     const processRequest = async () => {
       try {
+        if (lastSentVolumeRef.current !== latestVolume) return;
         await setVolumeWS(latestVolume);
         lastVolumeUpdateTimeRef.current = Date.now();
       } catch (err) {
         console.error("Error setting volume:", getErrorMessage(err));
+        if (lastSentVolumeRef.current !== latestVolume) return;
 
         try {
           if (direction === "up") {
@@ -491,7 +507,7 @@ export function useSpotifyPlayerControls(
 
     if (timeSinceLastUpdate < minInterval) {
       const delay = minInterval - timeSinceLastUpdate;
-      setTimeout(processRequest, delay);
+      volumeTimeoutRef.current = setTimeout(processRequest, delay);
     } else {
       await processRequest();
     }

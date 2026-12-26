@@ -156,7 +156,6 @@ just -f image/Justfile ssh                # interactive shell
 just -f image/Justfile console start      # UART agent on /dev/ttyUSB0
 just -f image/Justfile reboot-to-maskrom  # drop to 1b8e:c003 for full reflash
 just -f image/Justfile flash              # full image via flashthing-cli
-just -f image/Justfile ota                # delta OTA push to a booted device
 ```
 
 The UART agent keeps FT232 RTS deasserted (it's wired to the SoC reset pin), so the board doesn't reset every time another process opens the serial node. Don't open `/dev/ttyUSB0` directly while the agent is running.
