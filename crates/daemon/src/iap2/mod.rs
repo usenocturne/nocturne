@@ -365,6 +365,7 @@ fn ea_priority(priority: AppMessagePriority) -> EaPriority {
 struct SessionEventContext<'a> {
     websocket_server: &'a Option<Arc<WebSocketServer>>,
     device_address: &'a Address,
+    hid_started: &'a mut bool,
     now_playing_state: &'a mut NowPlayingState,
     call_tracker: &'a mut CallTracker,
     app_manager: &'a mut AppCommunicationManager,
@@ -377,7 +378,7 @@ struct WebSocketMessageContext<'a> {
     app_manager: &'a mut AppCommunicationManager,
     active_ea: Option<&'a ActiveEaStream>,
     websocket_server: &'a Option<Arc<WebSocketServer>>,
-    hid_tx: &'a mpsc::Sender<HidCommand>,
+    hid_tx: Option<&'a mpsc::Sender<HidCommand>>,
     telephony_tx: &'a mpsc::Sender<TelephonyCommand>,
     call_tracker: &'a CallTracker,
     link_command_tx: &'a mpsc::Sender<Iap2Command>,
@@ -390,6 +391,10 @@ impl Iap2Connection {
 
     pub fn route_id(&self) -> String {
         format!("iap2:{}", self.device_address)
+    }
+
+    pub fn closing_signal(&self) -> CancellationToken {
+        self.disconnect.child_token()
     }
 
     pub fn user_disconnect_flag(&self) -> Arc<Mutex<bool>> {
@@ -493,6 +498,14 @@ impl Iap2Connection {
         self.cleanup_complete.cancelled().await;
     }
 
+    pub async fn can_replace(&self) -> bool {
+        if self.is_running().await {
+            return false;
+        }
+        self.wait_for_cleanup().await;
+        true
+    }
+
     pub async fn mark_user_initiated_disconnect(&self) {
         *self.user_initiated_disconnect.lock().await = true;
     }
@@ -593,6 +606,7 @@ async fn run_iap2_connection(
         .spotify_installed_flag()
         .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
     let mut spotify_handoff = SpotifyHandoff::Idle;
+    let mut hid_started = false;
     let mut now_playing_state = NowPlayingState::default();
     let mut call_tracker = CallTracker::new(device_address.to_string());
     let mut active_ea: Option<ActiveEaStream> = None;
@@ -668,6 +682,7 @@ async fn run_iap2_connection(
                             let context = SessionEventContext {
                                 websocket_server: &websocket_server,
                                 device_address: &device_address,
+                                hid_started: &mut hid_started,
                                 now_playing_state: &mut now_playing_state,
                                 call_tracker: &mut call_tracker,
                                 app_manager: &mut app_manager,
@@ -723,7 +738,7 @@ async fn run_iap2_connection(
                                 app_manager: &mut app_manager,
                                 active_ea: active_ea.as_ref(),
                                 websocket_server: &websocket_server,
-                                hid_tx: &session_hid_tx,
+                                hid_tx: hid_started.then_some(&session_hid_tx),
                                 telephony_tx: &telephony_tx,
                                 call_tracker: &call_tracker,
                                 link_command_tx: &link_command_tx,
@@ -809,6 +824,7 @@ async fn run_iap2_connection(
         result = connection_loop => result,
     };
 
+    disconnect.cancel();
     broadcast_phone_call_events(&websocket_server, call_tracker.drain("connection_lost")).await;
     session_handle.abort();
     disconnect_link(&link_command_tx, link_handle).await;
@@ -839,6 +855,7 @@ async fn handle_session_event(
     let SessionEventContext {
         websocket_server,
         device_address,
+        hid_started,
         now_playing_state,
         call_tracker,
         app_manager,
@@ -880,6 +897,7 @@ async fn handle_session_event(
             .await;
         }
         SessionEvent::Identified => info!(%device_address, "Identification accepted"),
+        SessionEvent::HidStarted => *hid_started = true,
         SessionEvent::IdentificationRejected { rejected_params } => {
             warn!(?rejected_params, %device_address, "Identification rejected");
         }
@@ -994,6 +1012,18 @@ async fn handle_now_playing_update(
             )
             .await;
     }
+}
+
+async fn send_websocket_hid(
+    hid_tx: Option<&mpsc::Sender<HidCommand>>,
+    command: HidCommand,
+) -> Result<()> {
+    let tx = hid_tx.ok_or_else(|| {
+        NocturnedError::Iap2Protocol("iPhone media controls are not ready".into())
+    })?;
+    tx.send(command)
+        .await
+        .map_err(|err| NocturnedError::Iap2Protocol(err.to_string()))
 }
 
 async fn handle_websocket_message_new(
@@ -1119,7 +1149,7 @@ async fn handle_websocket_message_new(
 
     if method.starts_with("media.control.") {
         if let Some(cmd) = crate::app::hid_mapping::method_to_hid_command(method) {
-            match hid_tx.send(cmd).await {
+            match send_websocket_hid(hid_tx, cmd).await {
                 Ok(()) => {
                     if let Some(ws_server) = websocket_server {
                         let result = media_control_response_payload(method)
@@ -1604,6 +1634,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn websocket_media_waits_for_hid_and_survives_ea_close() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let command = HidCommand::Pulse(iap2_rs::csm::hid::report_bit::NEXT);
+        let mut started = false;
+        for (event, ready) in [
+            (
+                SessionEvent::LinkEstablished(Lsp::accessory_default()),
+                false,
+            ),
+            (SessionEvent::Identified, false),
+            (SessionEvent::HidStarted, true),
+            (SessionEvent::EaStreamClosed { stream_id: 7 }, true),
+        ] {
+            handle_session_event(
+                event,
+                SessionEventContext {
+                    websocket_server: &None,
+                    device_address: &test_connection().device_address,
+                    hid_started: &mut started,
+                    now_playing_state: &mut NowPlayingState::default(),
+                    call_tracker: &mut CallTracker::new("phone"),
+                    app_manager: &mut AppCommunicationManager::new(mpsc::unbounded_channel().0),
+                    active_ea: &mut None,
+                    ea_inbound_rx: &mut None,
+                    next_local_session_id: &mut 1,
+                },
+            )
+            .await
+            .unwrap();
+            let result = send_websocket_hid(started.then_some(&tx), command).await;
+            if ready {
+                result.unwrap();
+                assert_eq!(rx.try_recv(), Ok(command));
+            } else {
+                assert!(result.unwrap_err().to_string().contains("not ready"));
+                assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+            }
+        }
+        drop(rx);
+        assert!(send_websocket_hid(Some(&tx), command).await.is_err());
+    }
+
+    #[tokio::test]
     async fn failed_ea_send_never_leaves_artwork_pending() {
         let mut handler = MsgPackProtocolHandler::new(None);
         for (params, expected_error) in [
@@ -1660,6 +1733,18 @@ mod tests {
         worker.await.unwrap();
         assert!(!connection.is_running().await);
         connection.run().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn replacement_waits_for_cleanup_of_the_stopped_iphone() {
+        let connection = test_connection();
+        assert!(!connection.can_replace().await);
+        connection.stopped.cancel();
+        let replacement = connection.can_replace();
+        tokio::pin!(replacement);
+        assert!(futures::poll!(&mut replacement).is_pending());
+        connection.cleanup_complete_signal().cancel();
+        assert!(replacement.await);
     }
 
     #[tokio::test]

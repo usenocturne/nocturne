@@ -272,6 +272,13 @@ export const shouldAutomaticallyReconnectPlatform = (
   _platform: string | null | undefined,
 ) => true;
 
+const pairingAddress = (event: Record<string, unknown>) => {
+  if (typeof event.address === "string" && event.address) return event.address;
+  if (typeof event.device !== "string") return undefined;
+  const match = /\/dev_((?:[\da-f]{2}_){5}[\da-f]{2})$/i.exec(event.device);
+  return match?.[1].replace(/_/g, ":");
+};
+
 export const getBluetoothPairingUiUpdate = (
   topic: unknown,
   value: unknown,
@@ -301,8 +308,7 @@ export const getBluetoothPairingUiUpdate = (
           event.request_id.length > 0
             ? { requestId: event.request_id }
             : {}),
-          address:
-            typeof event.address === "string" ? event.address : undefined,
+          address: pairingAddress(event),
           name: typeof event.name === "string" ? event.name : undefined,
         },
       };
@@ -329,16 +335,15 @@ export const applyBluetoothPairingUiUpdate = (
   update: BluetoothPairingUiUpdate,
 ): PairingRequest | null => {
   if (update?.action === "show") return update.request;
-  if (
-    update?.action === "clear" &&
-    (!update.requestId || update.requestId === current?.requestId) &&
-    (!current?.requestId ||
-      !current.address ||
-      !update.address ||
-      update.address.toUpperCase() === current.address.toUpperCase())
-  )
-    return null;
-  return current;
+  if (update?.action !== "clear" || !current) return current;
+  if (update.requestId && update.requestId !== current.requestId)
+    return current;
+  if (update.address) {
+    if (!current.address) return current.requestId ? current : null;
+    if (update.address.toUpperCase() !== current.address.toUpperCase())
+      return current;
+  }
+  return null;
 };
 
 export const getBluetoothPresentationState = ({
@@ -1875,7 +1880,7 @@ const handleBluetoothSingletonMessage = (data: WsMessage) => {
       btActiveSessions.delete(ev.device);
       if (ev.device === localStorage.getItem("lastConnectedBluetoothDevice")) {
         lastBtSessionClosedAt = Date.now();
-        lastBtLinkDownAt = Date.now();
+        if (btActiveSessions.size === 0) lastBtLinkDownAt = Date.now();
       }
     }
     return;
@@ -1890,12 +1895,15 @@ const handleBluetoothSingletonMessage = (data: WsMessage) => {
     if (appSession && appSession.device !== ev.device) clearAppSession();
     const connType =
       typeof ev.connection_type === "string" ? ev.connection_type : "unknown";
-    btConnectionTypeByDevice.set(ev.device, connType);
-    if (
-      lastBtLinkDownAt > 0 &&
-      Date.now() - lastBtLinkDownAt >= APP_RELAUNCH_NEW_DRIVE_GAP_MS
-    ) {
-      appLaunchRequested = false;
+    btConnectionTypeByDevice.set(
+      ev.device,
+      connType === "generic" ? "spp" : connType,
+    );
+    if (lastBtLinkDownAt > 0) {
+      if (Date.now() - lastBtLinkDownAt >= APP_RELAUNCH_NEW_DRIVE_GAP_MS) {
+        appLaunchRequested = false;
+      }
+      lastBtLinkDownAt = 0;
     }
     btActiveSessions.add(ev.device);
     localStorage.setItem("lastConnectedBluetoothDevice", ev.device);
@@ -1918,11 +1926,11 @@ const handleBluetoothSingletonMessage = (data: WsMessage) => {
       forgetReconnectTarget(ev.device);
       return;
     }
-    lastBtLinkDownAt = Date.now();
     if (adoptLiveBtSession()) {
       completeBtReconnectSuccess();
       return;
     }
+    lastBtLinkDownAt = Date.now();
     const reconnectWasActive =
       btReconnectInProgress || btReconnectTimer || btReconnectSettleDevice;
     if (btReconnectSettleDevice === ev.device) {
@@ -2561,7 +2569,7 @@ export const useBluetooth = () => {
   const [pairingRequest, setPairingRequest] = useState<PairingRequest | null>(
     null,
   );
-  const pairingRevision = useRef(0);
+  const pendingPairingClears = useRef<BluetoothPairingUiUpdate[] | null>(null);
   const [connectedDevices, setConnectedDevices] = useState<
     BluetoothDevice[] | null
   >(null);
@@ -2902,7 +2910,11 @@ export const useBluetooth = () => {
         const pairingUiUpdate = getBluetoothPairingUiUpdate(topic, ev);
 
         if (pairingUiUpdate) {
-          pairingRevision.current += 1;
+          if (pairingUiUpdate.action === "show") {
+            pendingPairingClears.current = null;
+          } else {
+            pendingPairingClears.current?.push(pairingUiUpdate);
+          }
           setPairingRequest((current) =>
             applyBluetoothPairingUiUpdate(current, pairingUiUpdate),
           );
@@ -3047,26 +3059,36 @@ export const useBluetooth = () => {
 
   useEffect(() => {
     if (!wsConnected) {
-      pairingRevision.current += 1;
       setPairingRequest(null);
       return;
     }
-    let cancelled = false;
-    const revision = pairingRevision.current;
+    const clears: BluetoothPairingUiUpdate[] = [];
+    pendingPairingClears.current = clears;
     sendNocturneWsRequest<{ request?: unknown }>("bluetooth.pairing.pending")
       .then((response) => {
-        if (cancelled || revision !== pairingRevision.current) return;
+        if (pendingPairingClears.current !== clears) return;
         const update = getBluetoothPairingUiUpdate(
           "bluetooth.agent",
           response?.request,
         );
-        setPairingRequest(update?.action === "show" ? update.request : null);
+        if (update?.action === "show") {
+          setPairingRequest(
+            clears.reduce<PairingRequest | null>(
+              applyBluetoothPairingUiUpdate,
+              update.request,
+            ),
+          );
+        }
       })
       .catch((error) => {
         console.warn("Could not restore pending Bluetooth pairing:", error);
+      })
+      .finally(() => {
+        if (pendingPairingClears.current === clears)
+          pendingPairingClears.current = null;
       });
     return () => {
-      cancelled = true;
+      pendingPairingClears.current = null;
     };
   }, [wsConnected]);
 

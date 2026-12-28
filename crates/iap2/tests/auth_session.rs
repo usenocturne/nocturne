@@ -202,6 +202,7 @@ async fn auth_succeeds_then_identification_completes() {
 
     h.send_csm(IdentificationAccepted).await;
     assert!(matches!(h.next_event().await, SessionEvent::Identified));
+    assert!(matches!(h.next_event().await, SessionEvent::HidStarted));
 }
 
 #[tokio::test(flavor = "current_thread")]

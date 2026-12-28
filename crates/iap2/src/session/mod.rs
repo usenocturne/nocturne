@@ -94,6 +94,7 @@ pub enum SessionEvent {
     LinkEstablished(Lsp),
     Authenticated,
     Identified,
+    HidStarted,
     AuthFailed,
     IdentificationRejected {
         rejected_params: Vec<u16>,
@@ -249,7 +250,9 @@ impl<M: MfiAccess> Iap2Session<M> {
                     self.now_playing
                         .ensure_subscribed(&self.link_command_tx)
                         .await?;
-                    self.hid.ensure_started(&self.link_command_tx).await?;
+                    self.hid
+                        .ensure_started(&self.link_command_tx, &self.session_events_tx)
+                        .await?;
                     self.telephony
                         .ensure_subscribed(&self.link_command_tx)
                         .await?;

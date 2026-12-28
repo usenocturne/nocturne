@@ -231,6 +231,31 @@ export function useCarThingSpotifyIntegration(
     if (!carThingStores || !currentPlayback?.item) {
       currentImageUrlsRef.current = [];
       shouldInjectPushedArtworkRef.current = false;
+      if (carThingStores?.playerStore?.isOtherMediaPlaying) {
+        lastTrackId.current = null;
+        lastCheckedTrackId.current = null;
+        lastPhoneLikedState.current = null;
+        runInAction(() => {
+          const {
+            playingInfoUiState: info,
+            controlButtonsUiState: buttons,
+            volumeUiState,
+          } = carThingStores.npvStore;
+          carThingStores.playerStore.reset();
+          info.currentItem = { uid: "", uri: "", image_uri: "" };
+          info.title = "";
+          info.subtitle = "";
+          info.isPlayingSpotify = true;
+          info.onRepeat = false;
+          info.onRepeatOnce = false;
+          buttons.isPlaying = false;
+          buttons.isSaved = false;
+          buttons.isShuffled = false;
+          buttons.controlButtonSet = "music";
+          buttons.showOtherMediaControls = false;
+          volumeUiState.isPlayingSpotify = true;
+        });
+      }
       return;
     }
 

@@ -18,7 +18,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use tokio::sync::mpsc;
 
-use super::{send_csm, SessionEvent};
+use super::{emit, send_csm, SessionEvent};
 use crate::{
     csm::{
         hid::{
@@ -52,7 +52,6 @@ pub enum HidCommand {
 enum HidState {
     /// Identification has not yet been Accepted; StartHID has not been sent.
     Idle,
-    /// StartHID has been sent and acknowledged by iOS reaching Accepted.
     Started,
     /// StopHID has been sent (session teardown).
     Stopped,
@@ -112,6 +111,7 @@ impl HidFlow {
     pub(super) async fn ensure_started(
         &mut self,
         link_command_tx: &mpsc::Sender<Iap2Command>,
+        session_events_tx: &mpsc::Sender<SessionEvent>,
     ) -> Result<()> {
         if matches!(self.state, HidState::Idle) {
             tracing::debug!("iap2 hid: sending StartHID");
@@ -123,6 +123,7 @@ impl HidFlow {
             };
             send_csm(start, link_command_tx).await?;
             self.state = HidState::Started;
+            emit(session_events_tx, SessionEvent::HidStarted).await;
         }
         Ok(())
     }
@@ -172,6 +173,7 @@ impl HidFlow {
         &mut self,
         link_command_tx: &mpsc::Sender<Iap2Command>,
     ) -> Result<()> {
+        self.rx.close();
         if matches!(self.state, HidState::Started) {
             let stop = StopHID {
                 component_id: TRANSPORT_COMPONENT_ID,
@@ -192,5 +194,31 @@ impl HidFlow {
         tokio::time::sleep(TAP_RELEASE_DELAY).await;
         send_csm(transport_report(0), link_command_tx).await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn hid_ready_is_emitted_once_only_after_start_is_queued() {
+        let (commands, rx) = mpsc::channel(1);
+        let mut hid = HidFlow::new(rx);
+        let (events, mut event_rx) = mpsc::channel(2);
+        let (link, link_rx) = mpsc::channel(1);
+        drop(link_rx);
+        assert!(hid.ensure_started(&link, &events).await.is_err());
+        assert!(event_rx.try_recv().is_err());
+
+        let (link, mut link_rx) = mpsc::channel(2);
+        hid.ensure_started(&link, &events).await.unwrap();
+        hid.ensure_started(&link, &events).await.unwrap();
+        assert!(matches!(link_rx.try_recv(), Ok(Iap2Command::Send { .. })));
+        assert!(link_rx.try_recv().is_err());
+        assert!(matches!(event_rx.try_recv(), Ok(SessionEvent::HidStarted)));
+        assert!(event_rx.try_recv().is_err());
+        hid.shutdown(&link).await.unwrap();
+        assert!(commands.is_closed());
     }
 }

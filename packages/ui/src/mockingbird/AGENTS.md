@@ -65,6 +65,8 @@ Preserve playlist order and repeats. Advance fetches by the raw page span, but c
 
 Bluetooth device snapshots drive the visible list. Leave automatic reconnect ownership to the WebSocket singleton. Use its shared disconnect helper even when only the BLE link remains.
 
+Phone playback can have no app name or artist. Route controls using `is_phone_media` and clear the stored phone track and controls when the parent reports playback has stopped.
+
 The first muted report for a Spotify Connect output resets the dial immediately, even during the local volume debounce. Repeated reports of the same zero must not reset an upward turn.
 
 Mockingbird preserves its Spotify heart controls, including local files, but its `other_media` Now Playing layout uses spacers at both outer positions. Phone-media feedback remains exclusive to the main Nocturne UI. The dial must never seek phone media. Episode saves and tracklist hearts pass complete Spotify URIs to the shared library controls so the companion can distinguish episodes, albums, playlists, artists and shows from bare track ids.

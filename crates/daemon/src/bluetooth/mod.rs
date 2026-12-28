@@ -1748,22 +1748,6 @@ impl BluetoothDaemon {
                             }
                         }
 
-                        let ws_server = websocket_server.clone();
-                        if let Some(ws) = &ws_server {
-                            ws.broadcast_event(
-                                "bluetooth.connection".to_string(),
-                                typed_json(BluetoothConnectionEvent {
-                                    event: "connection_established".to_string(),
-                                    device: device.to_string(),
-                                    connection_type: Some("generic".to_string()),
-                                    device_type: None,
-                                    channel: None,
-                                    initiated_by: None,
-                                }),
-                            )
-                            .await;
-                        }
-
                         let (app_tx, app_rx) = mpsc::unbounded_channel::<AppMessage>();
                         let connection_id = uuid::Uuid::new_v4().to_string();
 
@@ -1774,6 +1758,22 @@ impl BluetoothDaemon {
                                 device_address: device,
                                 tx: app_tx,
                             });
+                        }
+
+                        let ws_server = websocket_server.clone();
+                        if let Some(ws) = &ws_server {
+                            ws.bluetooth_connected(
+                                spp_connection_route(&connection_id),
+                                BluetoothConnectionEvent {
+                                    event: "connection_established".to_string(),
+                                    device: device.to_string(),
+                                    connection_type: Some("generic".to_string()),
+                                    device_type: None,
+                                    channel: None,
+                                    initiated_by: None,
+                                },
+                            )
+                            .await;
                         }
 
                         let generic_conns = generic_connections.clone();
@@ -2045,27 +2045,24 @@ impl BluetoothDaemon {
             remove_generic_connection(&mut conns, &connection_id, device)
         };
 
-        if let Some(ws_server) = &websocket_server {
-            ws_server.clear_app_ready_for_route(&connection_route).await;
-        }
-
         if has_remaining_connection {
             info!(
                 "SPP connection {} for {} closed while another connection remains active",
                 connection_id, device
             );
-        } else if let Some(ws_server) = &websocket_server {
+        }
+        if let Some(ws_server) = &websocket_server {
             ws_server
-                .broadcast_event(
-                    "bluetooth.connection".to_string(),
-                    typed_json(BluetoothConnectionEvent {
+                .bluetooth_disconnected(
+                    &connection_route,
+                    BluetoothConnectionEvent {
                         event: "connection_closed".to_string(),
                         device: device.to_string(),
                         connection_type: Some("android".to_string()),
                         device_type: None,
                         channel: None,
                         initiated_by: None,
-                    }),
+                    },
                 )
                 .await;
         }
@@ -2256,9 +2253,18 @@ impl BluetoothDaemon {
                 "unsolicited iAP2 connection"
             )));
         }
-        if Self::has_live_iap2_connection(&inputs.connections, device).await {
-            info!(%device, "Ignoring duplicate iAP2 stream");
-            return Ok(());
+        let previous = inputs
+            .connections
+            .lock()
+            .await
+            .iter()
+            .find(|conn| conn.address() == device)
+            .cloned();
+        if let Some(previous) = previous {
+            if !previous.can_replace().await {
+                info!(%device, "Ignoring duplicate iAP2 stream");
+                return Ok(());
+            }
         }
 
         Self::handle_new_connection(device, stream, inputs.fork(), cancel_reconnect).await?;
@@ -2315,31 +2321,33 @@ impl BluetoothDaemon {
                 Self::cancel_iap2_reconnect(&inputs.reconnects, device).await;
             }
 
-            if let Some(ws_server) = &websocket_server_clone {
-                ws_server
-                    .broadcast_event(
-                        "bluetooth.connection".to_string(),
-                        typed_json(BluetoothConnectionEvent {
-                            event: "connection_established".to_string(),
-                            device: device.to_string(),
-                            connection_type: Some("iap2".to_string()),
-                            device_type: Some("iphone".to_string()),
-                            channel: Some(IAP2_RFCOMM_CHANNEL),
-                            initiated_by: None,
-                        }),
-                    )
-                    .await;
-            }
-
-            let conn_clone = connection.clone();
-            let user_flag = conn_clone.user_disconnect_flag();
-            let cleanup_complete = conn_clone.cleanup_complete_signal();
-            if let Some(manager) = &ancs_manager {
-                manager.attach(device, ancs_connection_id.clone()).await;
-            }
+            let (published_tx, published_rx) = tokio::sync::oneshot::channel();
+            inputs.connections.lock().await.push(connection.clone());
             tokio::spawn(async move {
-                let _cleanup_guard = cleanup_complete.drop_guard();
-                if let Err(e) = conn_clone.run().await {
+                let cleanup_guard = connection.cleanup_complete_signal().drop_guard();
+                let user_flag = connection.user_disconnect_flag();
+                if let Some(ws_server) = &websocket_server_clone {
+                    ws_server
+                        .register_bluetooth_link(
+                            connection.route_id(),
+                            BluetoothConnectionEvent {
+                                event: "connection_established".to_string(),
+                                device: device.to_string(),
+                                connection_type: Some("iap2".to_string()),
+                                device_type: Some("iphone".to_string()),
+                                channel: Some(IAP2_RFCOMM_CHANNEL),
+                                initiated_by: None,
+                            },
+                            Some(connection.closing_signal()),
+                        )
+                        .await;
+                }
+
+                if let Some(manager) = &ancs_manager {
+                    manager.attach(device, ancs_connection_id.clone()).await;
+                }
+                let _ = published_tx.send(());
+                if let Err(e) = connection.run().await {
                     error!("iAP2 connection error: {}", e);
                 }
                 info!("iAP2 connection closed for {}", device);
@@ -2349,9 +2357,6 @@ impl BluetoothDaemon {
 
                 let user = *user_flag.lock().await;
                 if let Some(ws_server) = &websocket_server_clone {
-                    ws_server
-                        .clear_app_ready_for_route(&format!("iap2:{device}"))
-                        .await;
                     let payload = BluetoothConnectionEvent {
                         event: "connection_closed".to_string(),
                         device: device.to_string(),
@@ -2361,23 +2366,25 @@ impl BluetoothDaemon {
                         initiated_by: user.then(|| "user".to_string()),
                     };
                     ws_server
-                        .broadcast_event("bluetooth.connection".to_string(), typed_json(payload))
+                        .bluetooth_disconnected(&format!("iap2:{device}"), payload)
                         .await;
                 }
 
-                // Drop this now-dead handle. Unless the user asked to disconnect,
-                // recover the half-open state (iAP2 down while the ACL stays up) by
-                // re-dialing the iPhone instead of waiting for a manual reconnect.
-                Self::prune_dead_iap2_connections(&connections_for_task).await;
+                connections_for_task
+                    .lock()
+                    .await
+                    .retain(|conn| conn.address() != device);
+                drop(cleanup_guard);
                 if !user {
                     Self::arm_iap2_reconnect(reconnect_inputs, device, true).await;
                 }
             });
 
-            let mut conns = inputs.connections.lock().await;
-            conns.push(connection);
-
-            Ok(())
+            published_rx.await.map_err(|_| {
+                crate::error::NocturnedError::Iap2Protocol(
+                    "Connection monitor stopped before publishing the iAP2 link".into(),
+                )
+            })
         })
     }
 
@@ -2438,17 +2445,6 @@ impl BluetoothDaemon {
                 }
             });
         }
-    }
-
-    async fn prune_dead_iap2_connections(connections: &Arc<Mutex<Vec<Iap2Connection>>>) {
-        let mut conns = connections.lock().await;
-        let mut live = Vec::with_capacity(conns.len());
-        for conn in conns.drain(..) {
-            if conn.is_running().await {
-                live.push(conn);
-            }
-        }
-        *conns = live;
     }
 
     async fn finish_explicit_mac_probe(
@@ -2894,17 +2890,14 @@ impl BluetoothDaemon {
 
         if let Some(ws_server) = &inputs.websocket_server {
             ws_server
-                .broadcast_event(
-                    "bluetooth.connection".to_string(),
-                    typed_json(BluetoothConnectionEvent {
-                        event: "connecting".to_string(),
-                        device: address.to_string(),
-                        connection_type: Some("auto".to_string()),
-                        device_type: None,
-                        channel: None,
-                        initiated_by: None,
-                    }),
-                )
+                .broadcast_bluetooth_connection(BluetoothConnectionEvent {
+                    event: "connecting".to_string(),
+                    device: address.to_string(),
+                    connection_type: Some("auto".to_string()),
+                    device_type: None,
+                    channel: None,
+                    initiated_by: None,
+                })
                 .await;
         }
 
@@ -3073,17 +3066,14 @@ impl BluetoothDaemon {
     ) -> Result<()> {
         if let Some(ws_server) = &websocket_server {
             ws_server
-                .broadcast_event(
-                    "bluetooth.connection".to_string(),
-                    typed_json(BluetoothConnectionEvent {
-                        event: "connector_probe".to_string(),
-                        device: address.to_string(),
-                        connection_type: Some("macos_connector".to_string()),
-                        device_type: None,
-                        channel: Some(Self::MACOS_CONNECTOR_PROBE_CHANNEL),
-                        initiated_by: Some("daemon".to_string()),
-                    }),
-                )
+                .broadcast_bluetooth_connection(BluetoothConnectionEvent {
+                    event: "connector_probe".to_string(),
+                    device: address.to_string(),
+                    connection_type: Some("macos_connector".to_string()),
+                    device_type: None,
+                    channel: Some(Self::MACOS_CONNECTOR_PROBE_CHANNEL),
+                    initiated_by: Some("daemon".to_string()),
+                })
                 .await;
         }
 
@@ -3178,20 +3168,14 @@ impl BluetoothDaemon {
         }
         if let Some(server) = &inputs.websocket_server {
             server
-                .clear_app_ready_for_route(&format!("iap2:{address}"))
-                .await;
-            server
-                .broadcast_event(
-                    "bluetooth.connection".to_string(),
-                    typed_json(BluetoothConnectionEvent {
-                        event: "connection_closed".to_string(),
-                        device: address.to_string(),
-                        connection_type: Some("rfcomm".to_string()),
-                        device_type: None,
-                        channel: None,
-                        initiated_by: Some("user".to_string()),
-                    }),
-                )
+                .broadcast_unowned_disconnect(BluetoothConnectionEvent {
+                    event: "connection_closed".to_string(),
+                    device: address.to_string(),
+                    connection_type: Some("rfcomm".to_string()),
+                    device_type: None,
+                    channel: None,
+                    initiated_by: Some("user".to_string()),
+                })
                 .await;
         }
         Ok(())

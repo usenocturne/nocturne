@@ -109,10 +109,12 @@ main.rs
 
 `media.control.*` RPCs arrive from two sources. Both resolve through `method_to_hid_command` in `app/hid_mapping.rs` and end in the iAP2 session's bounded HID channel (`session_hid_tx` in `run_iap2_connection`):
 
-- **UI WebSocket**: `iap2/mod.rs` sends to the session channel directly.
+- **UI WebSocket**: `iap2/mod.rs` rejects controls until the link emits `HidStarted` after queuing `StartHID`. Identification alone is too early. Closing EA leaves HID available on that link.
 - **Phone RPC**: `MsgPackProtocolHandler` in `app/msgpack.rs` sends through the unbounded channel installed by `set_hid_tx`, which the connection loop drains into the session channel.
 
 `method_to_hid_command` is the authoritative list of supported methods and aliases.
+
+The WebSocket server uses the ready companion route first. When no companion is ready, only mapped HID commands may use the single live iAP2 link. Keep the link through EA closure and retire it on Bluetooth session closure.
 
 ## ANTI-PATTERNS
 

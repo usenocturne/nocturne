@@ -310,6 +310,11 @@ export const normalizePhoneMediaLikeState = (
   };
 };
 
+const untitledPhoneTrackId = (
+  generation: MediaGeneration,
+  appName: string | null | undefined,
+) => `untitled:${generation ?? "native"}:${encodeURIComponent(appName || "")}`;
+
 export const getPhoneMediaTrackId = (
   appName: unknown,
   title: string,
@@ -2038,10 +2043,6 @@ export function useSpotifyPlayerState() {
         if (payloads.length > 0 && payloads[0]?.cluster?.player_state) {
           const playerState = payloads[0].cluster.player_state;
 
-          if (currentPlaybackRef.current?.item?.is_phone_media) {
-            lastSpotifyDeviceStateChange = Date.now();
-          }
-
           const previousItem = currentPlaybackRef.current?.item;
           const prevBlobUrl = previousItem?.album?.images?.[0]?.url;
           const shouldPreserveBlobArtwork =
@@ -2206,6 +2207,13 @@ export function useSpotifyPlayerState() {
           const admitted = admitSpotifyState(transformedState);
           if (!admitted) return;
 
+          if (
+            previousItem?.is_phone_media &&
+            admitted.is_playing &&
+            isResolvedSpotifyItem(admitted.item)
+          ) {
+            lastSpotifyDeviceStateChange = Date.now();
+          }
           lastDealerEventTimestamp = Date.now();
           if (hasUsableDealerArtwork(playerState)) {
             lastCompleteDealerStateTimestamp = lastDealerEventTimestamp;
@@ -2240,7 +2248,8 @@ export function useSpotifyPlayerState() {
         const media = normalizePhoneMediaAttributes(
           body.media_item_attributes ??
             body.mediaItemAttributes ??
-            body.MediaItemAttributes,
+            body.MediaItemAttributes ??
+            {},
         );
         const playback = normalizePhoneMediaAttributes(
           body.playback_attributes ??
@@ -2302,6 +2311,44 @@ export function useSpotifyPlayerState() {
 
         if (!media) return;
 
+        const timing = normalizePhoneMediaTiming(
+          media,
+          playback,
+          data.server_timestamp_ms,
+        );
+        let phoneAppName = playback.PlaybackAppName || null;
+        const isUntitled =
+          !isSpotifyPlayback &&
+          !hasNonEmptyText(media.MediaItemTitle) &&
+          !hasNonEmptyText(media.MediaItemArtist);
+        if (isUntitled) {
+          const current = currentPlaybackRef.current;
+          const previousApp = current?.currently_active_application;
+          const previousId = untitledPhoneTrackId(
+            incomingMediaGeneration,
+            previousApp,
+          );
+          const continuing =
+            current?.item?.uri === `local:media:${previousId}` &&
+            (!phoneAppName || phoneAppName === previousApp);
+          if (
+            playback.PlaybackStatus !== "playing" &&
+            !(continuing && playback.PlaybackStatus === "paused")
+          ) {
+            return;
+          }
+          if (
+            !continuing &&
+            (current?.is_playing || current?.item?.is_phone_media) &&
+            !hasNonEmptyText(phoneAppName) &&
+            timing.durationMs === 0 &&
+            timing.progressMs === null
+          ) {
+            return;
+          }
+          if (continuing) phoneAppName ??= previousApp ?? null;
+        }
+
         if (
           shouldIgnoreInactiveForeignMedia(
             currentPlaybackRef.current,
@@ -2328,12 +2375,12 @@ export function useSpotifyPlayerState() {
         if (mediaGenerationChanged) {
           clearPendingSpotifyArtworkContext();
         }
-        mediaGenerationCorrelator.recordMetadata(data.data);
         beginNowPlayingUpdateWindow();
         isProcessingArtwork = false;
 
         if (isSpotifyPlayback && !hasCompleteMetadata) {
           if (mediaGenerationChanged) {
+            mediaGenerationCorrelator.recordMetadata(data.data);
             mediaGenerationCorrelator.rejectCurrentArtwork();
             latestSpotifyPhoneMediaUpdate = null;
             pendingSpotifyMediaUpdate = null;
@@ -2344,6 +2391,7 @@ export function useSpotifyPlayerState() {
           }
           return;
         }
+        mediaGenerationCorrelator.recordMetadata(data.data);
 
         const spotifyPhoneMediaUpdate = isSpotifyPhoneMedia
           ? {
@@ -2411,11 +2459,7 @@ export function useSpotifyPlayerState() {
           const snapshot = createPhoneSpotifySnapshot(
             previousSnapshot,
             incomingTitleKey,
-            normalizePhoneMediaTiming(
-              media,
-              playback,
-              data.server_timestamp_ms,
-            ),
+            timing,
             incomingIsPlaying,
             receivedAt,
           );
@@ -2605,20 +2649,23 @@ export function useSpotifyPlayerState() {
           return;
         }
 
+        if (isUntitled) {
+          mediaGenerationCorrelator.rejectCurrentArtwork();
+          withheldPhoneArtwork.clear();
+          clearPendingSpotifyArtworkContext();
+        }
+
         const timeSinceSpotifyStateChange =
           Date.now() - lastSpotifyDeviceStateChange;
-        if (timeSinceSpotifyStateChange < 5000) {
+        if (
+          timeSinceSpotifyStateChange < 5000 &&
+          currentPlaybackRef.current?.is_playing &&
+          isResolvedSpotifyItem(currentPlaybackRef.current.item)
+        ) {
           return;
         }
 
-        const hasTitle = hasNonEmptyText(media.MediaItemTitle);
-        const hasArtist = hasNonEmptyText(media.MediaItemArtist);
-
-        if (!hasTitle && !hasArtist) {
-          return;
-        }
-
-        if (!playback.PlaybackAppName) {
+        if (!isUntitled && !playback.PlaybackAppName) {
           const currentItem = currentPlaybackRef.current?.item;
           if (currentItem && !currentItem.is_phone_media) {
             const incomingTitle = media.MediaItemTitle?.toLowerCase().trim();
@@ -2673,32 +2720,25 @@ export function useSpotifyPlayerState() {
               ? "context"
               : "off";
 
-        const isNotPlaying = !hasTitle && !hasArtist;
-
-        const title = isNotPlaying
-          ? "Not Playing"
+        const title = isUntitled
+          ? "Phone Audio"
           : media.MediaItemTitle || "Unknown Title";
-        const artist = isNotPlaying
+        const artist = isUntitled
           ? ""
           : media.MediaItemArtist || "Unknown Artist";
         const phoneMediaAlbumName =
           media.MediaItemAlbumName || media.MediaItemAlbum || null;
-        const albumName = isNotPlaying
-          ? "Not Playing"
-          : phoneMediaAlbumName || title;
-        const timing = normalizePhoneMediaTiming(
-          media,
-          playback,
-          data.server_timestamp_ms,
-        );
+        const albumName = phoneMediaAlbumName || title;
         const likeState = normalizePhoneMediaLikeState(media);
 
-        const newTrackId = getPhoneMediaTrackId(
-          playback.PlaybackAppName,
-          title,
-          artist,
-          albumName,
-        );
+        const newTrackId = isUntitled
+          ? untitledPhoneTrackId(incomingMediaGeneration, phoneAppName)
+          : getPhoneMediaTrackId(
+              playback.PlaybackAppName,
+              title,
+              artist,
+              albumName,
+            );
         const newTrackUri = `local:media:${newTrackId}`;
         const cachedArtworkForTrack = artworkCache.get(newTrackUri);
 
@@ -2718,20 +2758,20 @@ export function useSpotifyPlayerState() {
               id: `local-album-${albumName}`,
               uri: `local:album:${albumName}`,
               name: albumName,
-              images: isNotPlaying
-                ? [{ url: "/images/not-playing.webp" }]
-                : cachedArtworkForTrack
-                  ? [{ url: cachedArtworkForTrack }]
-                  : [{ url: "/images/not-playing.webp" }],
+              images: [
+                { url: cachedArtworkForTrack || "/images/not-playing.webp" },
+              ],
             },
-            artists: [
-              {
-                id: `local-artist-${artist}`,
-                uri: `local:artist:${artist}`,
-                name: artist,
-                type: "artist",
-              },
-            ],
+            artists: isUntitled
+              ? []
+              : [
+                  {
+                    id: `local-artist-${artist}`,
+                    uri: `local:artist:${artist}`,
+                    name: artist,
+                    type: "artist",
+                  },
+                ],
             duration_ms: timing.durationMs,
             is_phone_media: true,
             is_liked: likeState.liked,
@@ -2750,10 +2790,11 @@ export function useSpotifyPlayerState() {
 
           playback_speed: timing.playbackRate,
 
-          currently_active_application: playback.PlaybackAppName || null,
+          currently_active_application: phoneAppName,
         };
 
         clearPhoneSpotifyAuthority();
+        spotifyStateRevision += 1;
         processPlaybackState(transformedState);
       } else if (
         data.type === "event" &&
@@ -3053,7 +3094,10 @@ export function useSpotifyPlayerState() {
         if (requestRevision !== spotifyStateRevision) return;
 
         if (!data || Object.keys(data).length === 0) {
-          if (!phoneSpotifySnapshot) {
+          if (
+            !phoneSpotifySnapshot &&
+            !currentPlaybackRef.current?.item?.is_phone_media
+          ) {
             resetPlaybackState();
           }
         } else {

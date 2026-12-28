@@ -236,6 +236,44 @@ test("playback changes update observed context, cover and source", async () => {
   }
 });
 
+test("untitled phone playback routes play and pause to the phone until stopped", async () => {
+  const controls = {
+    phoneMediaPlay: mock(),
+    phoneMediaPause: mock(),
+    playTrack: mock(),
+  };
+  const playback = {
+    item: {
+      id: "private",
+      name: "Phone Audio",
+      artists: [],
+      is_phone_media: true,
+    },
+    is_playing: true,
+  };
+  await render(Integration, { playback, controls });
+  const { controlButtonsUiState: buttons, playingInfoUiState: info } =
+    stores.npvStore;
+  expect(buttons.isPlaying).toBe(true);
+  expect(info.title).toBe("Phone Audio");
+  buttons.handlePauseClick();
+  expect(controls.phoneMediaPause).toHaveBeenCalledTimes(1);
+  await render(Integration, {
+    playback: { ...playback, is_playing: false },
+    controls,
+  });
+  buttons.handlePlayClick();
+  expect(controls.phoneMediaPlay).toHaveBeenCalledTimes(1);
+  await render(Integration, { playback, controls });
+  await render(Integration, { playback: null, controls });
+  expect(stores.playerStore.isOtherMediaPlaying).toBe(false);
+  expect(buttons.isPlaying).toBe(false);
+  expect(buttons.showOtherMediaControls).toBe(false);
+  expect(info.title).toBe("");
+  buttons.handlePlayClick();
+  expect(controls.playTrack).toHaveBeenCalledTimes(1);
+});
+
 test("tracklist highlights receive the playing URI and optional queue UID", async () => {
   const list = new TracklistStore(stores).tracklistUiState;
   const context = { type: "playlist", uri: "spotify:playlist:a" };

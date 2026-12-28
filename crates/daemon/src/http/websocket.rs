@@ -1,3 +1,4 @@
+use crate::app::hid_mapping::method_to_hid_command;
 use crate::app::{AppMessage, AppMessagePriority};
 use crate::audio::WakeWordCommand;
 use crate::error::Result;
@@ -365,14 +366,69 @@ struct ActiveAppReady {
     source_peer: Option<String>,
 }
 
+struct BluetoothLink {
+    event: BluetoothConnectionEvent,
+    closing: Option<CancellationToken>,
+}
+
+impl BluetoothLink {
+    fn live(&self) -> Option<&BluetoothConnectionEvent> {
+        if self
+            .closing
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return None;
+        }
+        Some(&self.event)
+    }
+}
+
 #[derive(Default)]
 struct AppReadyRegistry {
     entries: HashMap<String, AppReadyEntry>,
     active_route: Option<String>,
     next_generation: u64,
+    links: HashMap<String, BluetoothLink>,
+    handoff_pending: bool,
 }
 
 impl AppReadyRegistry {
+    fn closing(&self, route: &str) -> bool {
+        self.links
+            .get(route)
+            .is_some_and(|link| link.live().is_none())
+    }
+
+    fn live_links(&self) -> impl Iterator<Item = &BluetoothConnectionEvent> {
+        self.links.values().filter_map(BluetoothLink::live)
+    }
+
+    fn has_link(&self, device: &str) -> bool {
+        self.live_links().any(|link| link.device == device)
+    }
+
+    fn selected_link(&self) -> Option<&BluetoothConnectionEvent> {
+        if let Some(route) = &self.active_route {
+            let link = self.links.get(route)?.live()?;
+            let peer = self.entries.get(route)?.source_peer.as_deref()?;
+            return (link.device == peer).then_some(link);
+        }
+        let mut links = self.live_links();
+        let first = links.next()?;
+        links
+            .all(|link| {
+                link.device == first.device && link.connection_type == first.connection_type
+            })
+            .then_some(first)
+    }
+
+    fn native_media_route(&self, method: &str) -> Option<String> {
+        method_to_hid_command(method)?;
+        let link = self.selected_link()?;
+        (link.connection_type.as_deref() == Some("iap2")).then(|| format!("iap2:{}", link.device))
+    }
+
     fn register(
         &mut self,
         route: Option<&str>,
@@ -390,10 +446,14 @@ impl AppReadyRegistry {
             },
         );
         self.active_route = Some(route);
+        self.handoff_pending = false;
     }
 
     fn active(&self) -> Option<ActiveAppReady> {
         let route = self.active_route.as_ref()?;
+        if self.closing(route) {
+            return None;
+        }
         let entry = self.entries.get(route)?;
         Some(ActiveAppReady {
             data: entry.data.clone(),
@@ -448,9 +508,11 @@ impl AppReadyRegistry {
             return None;
         }
 
+        self.handoff_pending = false;
         self.active_route = self
             .entries
             .iter()
+            .filter(|(route, _)| !self.closing(route))
             .max_by_key(|(_, entry)| entry.generation)
             .map(|(route, _)| route.clone());
         self.active()
@@ -700,25 +762,7 @@ impl WebSocketServer {
             disconnect: disconnect.clone(),
         };
 
-        {
-            let mut connections = self.connections.write().await;
-            connections.insert(connection_id.clone(), connection);
-        }
-
-        if let Some(active_app) = self.app_ready_registry.read().await.active() {
-            info!(
-                "Replaying cached app.ready to new WebSocket client {}",
-                connection_id
-            );
-            let connections = self.connections.read().await;
-            if let Some(conn) = connections.get(&connection_id) {
-                conn.enqueue(WebSocketMessage::Event {
-                    topic: "app.ready".to_string(),
-                    data: active_app.data,
-                    server_timestamp_ms: None,
-                });
-            }
-        }
+        self.register_client(connection).await;
 
         if let Some(muted) = *self.last_wakeword_state.read().await {
             debug!(
@@ -750,6 +794,26 @@ impl WebSocketServer {
             connection_id, addr
         );
         result
+    }
+
+    async fn register_client(&self, connection: WebSocketConnection) {
+        let registry = self.app_ready_registry.read().await;
+        let mut connections = self.connections.write().await;
+        if let Some(link) = registry.selected_link() {
+            connection.enqueue(WebSocketMessage::Event {
+                topic: "bluetooth.connection".into(),
+                data: serde_json::json!(link),
+                server_timestamp_ms: None,
+            });
+        }
+        if let Some(active_app) = registry.active() {
+            connection.enqueue(WebSocketMessage::Event {
+                topic: "app.ready".into(),
+                data: active_app.data,
+                server_timestamp_ms: None,
+            });
+        }
+        connections.insert(connection.id.clone(), connection);
     }
 
     async fn handle_websocket_messages(
@@ -1725,31 +1789,28 @@ impl WebSocketServer {
                             .await;
                         return Ok(());
                     };
-                    let active_app = self.app_ready_registry.read().await.active();
+                    let registry = self.app_ready_registry.read().await;
+                    let active_app = registry.active();
                     let target_connection = phone_request_route(device, active_app.as_ref());
-                    let app_request = serde_json::json!({
-                        "method": method,
-                        "params": params,
-                        "_targetConnection": target_connection,
-                    });
-                    let app_msg = AppMessage {
-                        id,
-                        protocol: "com.usenocturne.daemon".to_string(),
-                        session_id: 1,
-                        priority: AppMessagePriority::Normal,
-                        data: Bytes::from(serde_json::to_vec(&app_request)?),
-                    };
-                    if let Err(error) = self.app_manager_tx.send(app_msg) {
-                        error!(%error, "Failed to route native phone request");
+                    if registry.closing(&target_connection) {
+                        drop(registry);
+                        self.send_error(id, "Phone is disconnecting".into()).await;
+                        return Ok(());
                     }
-                    return Ok(());
+                    return self.forward_request(id, method, params, Some(&target_connection));
                 }
 
-                let Some(active_app) = self.app_ready_registry.read().await.active() else {
+                let registry = self.app_ready_registry.read().await;
+                let Some(active_app) = registry.active() else {
+                    if let Some(route) = registry.native_media_route(&method) {
+                        return self.forward_request(id, method, params, Some(&route));
+                    }
+                    drop(registry);
                     self.send_error(id, "No active app session".to_string())
                         .await;
                     return Ok(());
                 };
+                drop(registry);
                 let companion_platform = active_app
                     .data
                     .get("platform")
@@ -1813,25 +1874,7 @@ impl WebSocketServer {
                     );
                 }
 
-                let mut app_request = serde_json::json!({
-                    "method": method,
-                    "params": params,
-                });
-                if let Some(route) = active_app.route {
-                    app_request["_targetConnection"] = serde_json::json!(route);
-                }
-
-                let app_msg = AppMessage {
-                    id,
-                    protocol: "com.usenocturne.daemon".to_string(),
-                    session_id: 1,
-                    priority: AppMessagePriority::Normal,
-                    data: Bytes::from(serde_json::to_vec(&app_request)?),
-                };
-
-                if let Err(e) = self.app_manager_tx.send(app_msg) {
-                    error!("Failed to send message to app manager: {}", e);
-                }
+                return self.forward_request(id, method, params, active_app.route.as_deref());
             }
             _ => {
                 warn!("Unexpected WebSocket message type: {:?}", ws_msg);
@@ -1841,15 +1884,115 @@ impl WebSocketServer {
         Ok(())
     }
 
+    fn forward_request(
+        &self,
+        id: String,
+        method: String,
+        params: serde_json::Value,
+        route: Option<&str>,
+    ) -> Result<()> {
+        let mut request = serde_json::json!({ "method": method, "params": params });
+        if let Some(route) = route {
+            request["_targetConnection"] = serde_json::json!(route);
+        }
+        let message = AppMessage {
+            id,
+            protocol: "com.usenocturne.daemon".to_string(),
+            session_id: 1,
+            priority: AppMessagePriority::Normal,
+            data: Bytes::from(serde_json::to_vec(&request)?),
+        };
+        if let Err(error) = self.app_manager_tx.send(message) {
+            error!(%error, "Failed to route app request");
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn bluetooth_connected(&self, route: String, event: BluetoothConnectionEvent) {
+        self.register_bluetooth_link(route, event, None).await;
+    }
+
+    pub(crate) async fn register_bluetooth_link(
+        &self,
+        route: String,
+        event: BluetoothConnectionEvent,
+        closing: Option<CancellationToken>,
+    ) {
+        let mut registry = self.app_ready_registry.write().await;
+        let link = BluetoothLink {
+            event: event.clone(),
+            closing,
+        };
+        if link.live().is_none() {
+            return;
+        }
+        if registry.active_route.is_some()
+            && registry
+                .selected_link()
+                .is_some_and(|link| link.device != event.device)
+        {
+            registry.handoff_pending = true;
+        }
+        registry.links.insert(route, link);
+        self.broadcast_bluetooth_connection(event).await;
+    }
+
+    pub(crate) async fn bluetooth_disconnected(
+        &self,
+        route: &str,
+        event: BluetoothConnectionEvent,
+    ) {
+        self.fail_image_fetches_for_route(route).await;
+        let mut registry = self.app_ready_registry.write().await;
+        registry.links.remove(route);
+        self.retire_app_route(&mut registry, route).await;
+        if registry.has_link(&event.device) {
+            return;
+        }
+        self.broadcast_bluetooth_connection(event).await;
+        if registry.active_route.is_none() {
+            if let Some(link) = registry.selected_link() {
+                self.broadcast_bluetooth_connection(link.clone()).await;
+            }
+        } else if registry.handoff_pending
+            && registry.selected_link().is_some_and(|owner| {
+                registry
+                    .live_links()
+                    .all(|link| link.device == owner.device)
+            })
+        {
+            registry.handoff_pending = false;
+            if let Some(active) = registry.active() {
+                self.publish_ready(&registry, active.data).await;
+            }
+        }
+    }
+
+    pub(crate) async fn broadcast_unowned_disconnect(&self, event: BluetoothConnectionEvent) {
+        let registry = self.app_ready_registry.read().await;
+        if !registry.has_link(&event.device) {
+            self.broadcast_bluetooth_connection(event).await;
+        }
+    }
+
+    pub(crate) async fn broadcast_bluetooth_connection(&self, event: BluetoothConnectionEvent) {
+        self.send_event_to_clients("bluetooth.connection".into(), serde_json::json!(event))
+            .await;
+    }
+
     pub async fn clear_app_ready_for_route(&self, route: &str) {
         self.fail_image_fetches_for_route(route).await;
         let mut registry = self.app_ready_registry.write().await;
+        self.retire_app_route(&mut registry, route).await;
+    }
+
+    async fn retire_app_route(&self, registry: &mut AppReadyRegistry, route: &str) {
         let was_active = registry.is_active(route);
         let promoted = registry.remove(route);
         if !was_active {
             return;
         }
-        self.sync_voice_lock(&registry);
+        self.sync_voice_lock(registry);
         self.last_playback_active.store(false, Ordering::Relaxed);
 
         if let Some(active_app) = promoted {
@@ -1857,8 +2000,7 @@ impl WebSocketServer {
                 route = active_app.route.as_deref().unwrap_or("unscoped"),
                 "Promoted surviving app connection after active route closed"
             );
-            self.send_event_to_clients("app.ready".to_string(), active_app.data)
-                .await;
+            self.publish_ready(registry, active_app.data).await;
         } else {
             self.send_event_to_clients(
                 "subscription.updated".into(),
@@ -1866,6 +2008,13 @@ impl WebSocketServer {
             )
             .await;
         }
+    }
+
+    async fn publish_ready(&self, registry: &AppReadyRegistry, data: serde_json::Value) {
+        if let Some(link) = registry.selected_link() {
+            self.broadcast_bluetooth_connection(link.clone()).await;
+        }
+        self.send_event_to_clients("app.ready".into(), data).await;
     }
 
     fn sync_voice_lock(&self, registry: &AppReadyRegistry) {
@@ -1880,7 +2029,11 @@ impl WebSocketServer {
 
     pub async fn has_voice_session(&self) -> bool {
         let registry = self.app_ready_registry.read().await;
-        registry.active_route.is_some() && !registry.voice_locked()
+        registry
+            .active_route
+            .as_deref()
+            .is_some_and(|route| !registry.closing(route))
+            && !registry.voice_locked()
     }
 
     pub fn playback_active_flag(&self) -> Arc<AtomicBool> {
@@ -1901,15 +2054,18 @@ impl WebSocketServer {
     ) {
         if topic == "app.ready" || topic == "subscription.updated" {
             let mut registry = self.app_ready_registry.write().await;
-            if topic == "app.ready" {
-                registry.register(route, source_peer, data.clone());
-            } else if registry.is_active(route.unwrap_or(UNSCOPED_APP_ROUTE)) {
-                registry.update_active(&data);
-            } else {
+            if route.is_some_and(|route| registry.closing(route)) {
                 return;
             }
-            self.sync_voice_lock(&registry);
-            self.send_event_to_clients(topic, data).await;
+            if topic == "app.ready" {
+                registry.register(route, source_peer, data.clone());
+                self.sync_voice_lock(&registry);
+                self.publish_ready(&registry, data).await;
+            } else if registry.is_active(route.unwrap_or(UNSCOPED_APP_ROUTE)) {
+                registry.update_active(&data);
+                self.sync_voice_lock(&registry);
+                self.send_event_to_clients(topic, data).await;
+            }
             return;
         }
         if let Some(route) = route {
@@ -1970,6 +2126,381 @@ impl WebSocketServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn session_server() -> (WebSocketServer, mpsc::UnboundedReceiver<AppMessage>) {
+        let (app_tx, app_rx) = mpsc::unbounded_channel();
+        let server = WebSocketServer::new(
+            app_tx,
+            mpsc::unbounded_channel().0,
+            0,
+            Arc::new(Mutex::new(ImageCache::with_dir(std::env::temp_dir()))),
+        );
+        (server, app_rx)
+    }
+
+    async fn attach_kiosk(server: &WebSocketServer) -> mpsc::Receiver<WebSocketMessage> {
+        let (tx, rx) = mpsc::channel(8);
+        server
+            .register_client(WebSocketConnection {
+                id: Uuid::new_v4().to_string(),
+                addr: "127.0.0.1:1234".parse().unwrap(),
+                tx,
+                disconnect: CancellationToken::new(),
+            })
+            .await;
+        rx
+    }
+
+    fn link(device: &str, connection_type: &str) -> BluetoothConnectionEvent {
+        BluetoothConnectionEvent {
+            event: "connection_established".into(),
+            device: device.into(),
+            connection_type: Some(connection_type.into()),
+            device_type: None,
+            channel: None,
+            initiated_by: None,
+        }
+    }
+
+    async fn request(server: &WebSocketServer, method: &str) {
+        server
+            .handle_incoming_message(
+                &serde_json::json!({
+                    "type": "request", "id": method, "method": method, "params": {}
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn kiosk_replays_the_owning_phone_before_app_ready() {
+        let (server, mut app_rx) = session_server();
+        let owner = link("phone", "generic");
+        server
+            .bluetooth_connected("spp:owner".into(), owner.clone())
+            .await;
+        server
+            .bluetooth_connected("iap2:other".into(), link("other", "iap2"))
+            .await;
+        let mut during_handoff = attach_kiosk(&server).await;
+        assert!(during_handoff.try_recv().is_err(), "no owner yet");
+        let ready = serde_json::json!({"platform": "android"});
+        server
+            .broadcast_event_from_route(
+                "app.ready".into(),
+                ready.clone(),
+                Some("spp:owner"),
+                Some("phone"),
+            )
+            .await;
+        for mut rx in [during_handoff, attach_kiosk(&server).await] {
+            assert!(
+                matches!(rx.try_recv(), Ok(WebSocketMessage::Event { topic, data, .. })
+                if topic == "bluetooth.connection" && data == serde_json::json!(owner))
+            );
+            assert!(
+                matches!(rx.try_recv(), Ok(WebSocketMessage::Event { topic, data, .. })
+                if topic == "app.ready" && data == ready)
+            );
+            assert!(rx.try_recv().is_err());
+        }
+
+        request(&server, "media.control.play").await;
+        let payload: serde_json::Value =
+            serde_json::from_slice(&app_rx.try_recv().unwrap().data).unwrap();
+        assert_eq!(payload["_targetConnection"], "spp:owner");
+        server.clear_app_ready_for_route("spp:owner").await;
+        request(&server, "media.control.play").await;
+        assert!(
+            app_rx.try_recv().is_err(),
+            "ambiguous links must not receive HID"
+        );
+    }
+
+    fn next_event(rx: &mut mpsc::Receiver<WebSocketMessage>, expected: &str) -> serde_json::Value {
+        let WebSocketMessage::Event { topic, data, .. } = rx.try_recv().unwrap() else {
+            panic!("expected event {expected}");
+        };
+        assert_eq!(topic, expected);
+        data
+    }
+
+    async fn android_ready(server: &WebSocketServer, route: &str, peer: &str) {
+        server
+            .broadcast_event_from_route(
+                "app.ready".into(),
+                serde_json::json!({"platform": "android"}),
+                Some(route),
+                Some(peer),
+            )
+            .await;
+    }
+
+    async fn close_spp(server: &WebSocketServer, route: &str, peer: &str) {
+        server
+            .bluetooth_disconnected(
+                route,
+                BluetoothConnectionEvent {
+                    event: "connection_closed".into(),
+                    ..link(peer, "android")
+                },
+            )
+            .await;
+    }
+
+    #[tokio::test]
+    async fn failed_handoff_restores_the_owner_with_current_grants() {
+        let (server, _) = session_server();
+        server
+            .bluetooth_connected("spp:a".into(), link("A", "generic"))
+            .await;
+        android_ready(&server, "spp:a", "A").await;
+        let mut rx = attach_kiosk(&server).await;
+        next_event(&mut rx, "bluetooth.connection");
+        next_event(&mut rx, "app.ready");
+        server
+            .bluetooth_connected("spp:b".into(), link("B", "generic"))
+            .await;
+        assert_eq!(next_event(&mut rx, "bluetooth.connection")["device"], "B");
+        server
+            .broadcast_event_from_route(
+                "subscription.updated".into(),
+                serde_json::json!({"entitlements_verified": false}),
+                Some("spp:a"),
+                Some("A"),
+            )
+            .await;
+        next_event(&mut rx, "subscription.updated");
+
+        close_spp(&server, "spp:b", "B").await;
+        let closed = next_event(&mut rx, "bluetooth.connection");
+        assert_eq!(closed["device"], "B");
+        assert_eq!(closed["event"], "connection_closed");
+        assert_eq!(
+            next_event(&mut rx, "bluetooth.connection"),
+            serde_json::json!(link("A", "generic"))
+        );
+        let restored = next_event(&mut rx, "app.ready");
+        assert_eq!(restored["platform"], "android");
+        assert_eq!(restored["entitlements_verified"], false);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_handoff_does_not_restore_an_iphone_that_is_shutting_down() {
+        let (server, mut app_rx) = session_server();
+        let closing = CancellationToken::new();
+        server
+            .register_bluetooth_link("iap2:A".into(), link("A", "iap2"), Some(closing.clone()))
+            .await;
+        let ready = serde_json::json!({"platform": "ios", "subscribed": true});
+        server
+            .broadcast_event_from_route(
+                "app.ready".into(),
+                ready.clone(),
+                Some("iap2:A"),
+                Some("A"),
+            )
+            .await;
+        let mut rx = attach_kiosk(&server).await;
+        next_event(&mut rx, "bluetooth.connection");
+        next_event(&mut rx, "app.ready");
+        assert!(server.has_voice_session().await);
+        server
+            .bluetooth_connected("spp:b".into(), link("B", "generic"))
+            .await;
+        assert_eq!(next_event(&mut rx, "bluetooth.connection")["device"], "B");
+        closing.cancel();
+        close_spp(&server, "spp:b", "B").await;
+        assert_eq!(
+            next_event(&mut rx, "bluetooth.connection")["event"],
+            "connection_closed"
+        );
+        server
+            .broadcast_event_from_route("app.ready".into(), ready, Some("iap2:A"), Some("A"))
+            .await;
+        assert!(rx.try_recv().is_err());
+        assert!(attach_kiosk(&server).await.try_recv().is_err());
+        assert!(!server.has_voice_session().await);
+        request(&server, "media.control.play").await;
+        assert!(matches!(rx.try_recv(), Ok(WebSocketMessage::Error { .. })));
+        assert!(app_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn completed_handoff_does_not_replay_readiness_on_old_peer_close() {
+        let (server, _) = session_server();
+        for (route, peer) in [("spp:a", "A"), ("spp:b", "B")] {
+            server
+                .bluetooth_connected(route.into(), link(peer, "generic"))
+                .await;
+            android_ready(&server, route, peer).await;
+        }
+        let mut rx = attach_kiosk(&server).await;
+        assert_eq!(next_event(&mut rx, "bluetooth.connection")["device"], "B");
+        next_event(&mut rx, "app.ready");
+        close_spp(&server, "spp:a", "A").await;
+        assert_eq!(next_event(&mut rx, "bluetooth.connection")["device"], "A");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn kiosk_joining_mid_handoff_learns_the_survivor_before_it_becomes_ready() {
+        let (server, _) = session_server();
+        server
+            .bluetooth_connected("spp:a".into(), link("A", "generic"))
+            .await;
+        android_ready(&server, "spp:a", "A").await;
+        server
+            .bluetooth_connected("spp:b".into(), link("B", "generic"))
+            .await;
+        let mut rx = attach_kiosk(&server).await;
+        assert_eq!(next_event(&mut rx, "bluetooth.connection")["device"], "A");
+        next_event(&mut rx, "app.ready");
+        close_spp(&server, "spp:a", "A").await;
+        assert_eq!(
+            next_event(&mut rx, "subscription.updated")["entitlements_verified"],
+            false
+        );
+        let closed = next_event(&mut rx, "bluetooth.connection");
+        assert_eq!(closed["device"], "A");
+        assert_eq!(closed["event"], "connection_closed");
+        assert_eq!(
+            next_event(&mut rx, "bluetooth.connection"),
+            serde_json::json!(link("B", "generic"))
+        );
+        assert!(rx.try_recv().is_err());
+        android_ready(&server, "spp:b", "B").await;
+        assert_eq!(next_event(&mut rx, "bluetooth.connection")["device"], "B");
+        assert_eq!(next_event(&mut rx, "app.ready")["platform"], "android");
+    }
+
+    #[tokio::test]
+    async fn surviving_iphone_is_visible_without_an_app_stream() {
+        let (server, mut app_rx) = session_server();
+        server
+            .bluetooth_connected("spp:a".into(), link("A", "generic"))
+            .await;
+        server
+            .bluetooth_connected("iap2:B".into(), link("B", "iap2"))
+            .await;
+        let mut rx = attach_kiosk(&server).await;
+        assert!(rx.try_recv().is_err());
+        close_spp(&server, "spp:a", "A").await;
+        assert_eq!(
+            next_event(&mut rx, "bluetooth.connection")["event"],
+            "connection_closed"
+        );
+        assert_eq!(
+            next_event(&mut rx, "bluetooth.connection"),
+            serde_json::json!(link("B", "iap2"))
+        );
+        server
+            .broadcast_unowned_disconnect(BluetoothConnectionEvent {
+                event: "connection_closed".into(),
+                ..link("B", "rfcomm")
+            })
+            .await;
+        assert!(rx.try_recv().is_err());
+        request(&server, "media.control.next").await;
+        let payload: serde_json::Value =
+            serde_json::from_slice(&app_rx.try_recv().unwrap().data).unwrap();
+        assert_eq!(payload["_targetConnection"], "iap2:B");
+    }
+
+    #[tokio::test]
+    async fn late_spp_close_cannot_erase_a_replacement_on_the_same_peer() {
+        let (server, mut app_rx) = session_server();
+        for route in ["spp:old", "spp:new"] {
+            server
+                .bluetooth_connected(route.into(), link("phone", "generic"))
+                .await;
+            android_ready(&server, route, "phone").await;
+        }
+        let mut rx = attach_kiosk(&server).await;
+        next_event(&mut rx, "bluetooth.connection");
+        next_event(&mut rx, "app.ready");
+        close_spp(&server, "spp:old", "phone").await;
+        assert!(rx.try_recv().is_err(), "stale close reached the kiosk");
+        let mut fresh = attach_kiosk(&server).await;
+        assert_eq!(
+            next_event(&mut fresh, "bluetooth.connection")["device"],
+            "phone"
+        );
+        next_event(&mut fresh, "app.ready");
+        request(&server, "media.control.play").await;
+        let payload: serde_json::Value =
+            serde_json::from_slice(&app_rx.try_recv().unwrap().data).unwrap();
+        assert_eq!(payload["_targetConnection"], "spp:new");
+        close_spp(&server, "spp:new", "phone").await;
+        next_event(&mut rx, "subscription.updated");
+        assert_eq!(
+            next_event(&mut rx, "bluetooth.connection")["event"],
+            "connection_closed"
+        );
+        assert!(attach_kiosk(&server).await.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn closing_ea_preserves_only_native_controls_until_the_iphone_disconnects() {
+        let (server, mut app_rx) = session_server();
+        let iphone = link("phone", "iap2");
+        server
+            .bluetooth_connected("iap2:phone".into(), iphone.clone())
+            .await;
+        server
+            .broadcast_event_from_route(
+                "app.ready".into(),
+                serde_json::json!({"platform":"ios", "subscribed":true}),
+                Some("iap2:phone"),
+                Some("phone"),
+            )
+            .await;
+        server.clear_app_ready_for_route("iap2:phone").await;
+        let mut rx = attach_kiosk(&server).await;
+        assert!(
+            matches!(rx.try_recv(), Ok(WebSocketMessage::Event { topic, data, .. })
+            if topic == "bluetooth.connection" && data == serde_json::json!(iphone))
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "retired grants must not be replayed"
+        );
+
+        for method in [
+            "media.control.play",
+            "media.control.pause",
+            "media.control.next",
+            "media.control.volumeUp",
+        ] {
+            request(&server, method).await;
+            let payload: serde_json::Value =
+                serde_json::from_slice(&app_rx.try_recv().unwrap().data).unwrap();
+            assert_eq!(payload["_targetConnection"], "iap2:phone");
+            assert_eq!(payload["method"], method);
+        }
+        for method in ["media.control.unknown", "spotify.player.play"] {
+            request(&server, method).await;
+            assert!(
+                matches!(rx.try_recv(), Ok(WebSocketMessage::Error { id, .. }) if id == method)
+            );
+        }
+        server
+            .bluetooth_disconnected(
+                "iap2:phone",
+                BluetoothConnectionEvent {
+                    event: "connection_closed".into(),
+                    connection_type: Some("rfcomm".into()),
+                    ..iphone
+                },
+            )
+            .await;
+        assert!(attach_kiosk(&server).await.try_recv().is_err());
+        request(&server, "media.control.next").await;
+        assert!(app_rx.try_recv().is_err());
+    }
 
     #[tokio::test]
     async fn accept_retries_after_aborted_connection() {

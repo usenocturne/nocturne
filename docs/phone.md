@@ -20,6 +20,10 @@ Neither the UI reconnect singleton nor the daemon's iAP2 recovery dials a rememb
 
 If only the Bluetooth link remains, the UI targets that phone for recovery. A pending handoff or a BLE device list does not replace the remembered phone. Closing the current External Accessory stream retires its cached app readiness even when Bluetooth stays connected.
 
+The daemon sends the active companion's Bluetooth session before each live or cached `app.ready`. A kiosk that starts during a phone switch can then direct calls to the right phone. If the switch fails, the daemon restores the surviving phone's address and current readiness. When one phone remains, the kiosk learns its address even if the app never opens. A late close from an older SPP session leaves the replacement session intact. Reconnecting the kiosk WebSocket during a drive does not launch the iPhone app again.
+
+Native iPhone media buttons become available once the link has queued `StartHID`. If the app stream closes and a single iAP2 link remains, those buttons continue to work without restoring app permissions.
+
 The kiosk retires phone permissions when the owning device disconnects or a different device establishes a session. Until the new companion sends `app.ready`, a subscription update cannot grant access. A late clock or call response from the previous session is ignored. If only the app stream ends, the daemon sends a `subscription.updated` event revoking verification and admin access, or replays a surviving companion's own readiness.
 
 Startup bonds and repeated paired snapshots do not renew the two-minute pairing window. Outside an explicit pairing window, SPP ownership pauses reconnect advertising. A Car Thing Disconnect pauses that broadcast until another phone needs it and suppresses inbound sessions, automatic reconnects and notification-only links from that phone until Connect, a new pairing or a daemon restart. For a lost iAP2 session with only its BLE link left, the daemon may cycle that link once after three unsuccessful recovery rounds while no other session is active.
