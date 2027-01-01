@@ -212,7 +212,7 @@ This software contains calls to the Nocturne API. Any use, distribution, or modi
 
 ---
 
-> © 2026 Vanta Labs.
+> © 2027 Vanta Labs.
 
 > "Spotify" and "Car Thing" are trademarks of Spotify AB. This software is not affiliated with or endorsed by Spotify AB.
 
